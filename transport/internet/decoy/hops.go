@@ -156,7 +156,7 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 		e = &ttlEntry{hop: h.hop, margin: ttlMargin, guessed: true, at: now, until: now.Add(ttlLifetime)}
 		c.m[key] = e
 		c.mu.Unlock()
-		errors.LogInfo(context.Background(), "Spoof222: server hop ", h.hop, " for ", key, ", taken from ", network)
+		errors.LogInfo(context.Background(), "Decoy222: server hop ", h.hop, " for ", key, ", taken from ", network)
 		return e.ttl()
 	}
 	e = &ttlEntry{margin: margin, optionsBad: optionsBad, busy: make(chan struct{})}

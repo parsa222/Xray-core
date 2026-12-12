@@ -732,7 +732,7 @@ func TestXDriveXmux(t *testing.T) {
 	}
 }
 
-func TestSocketConfigSpoof222DialMode(t *testing.T) {
+func TestSocketConfigDecoy222DialMode(t *testing.T) {
 	build := func(js string) error {
 		var c SocketConfig
 		if err := json.Unmarshal([]byte(js), &c); err != nil {
@@ -742,21 +742,21 @@ func TestSocketConfigSpoof222DialMode(t *testing.T) {
 		return err
 	}
 	for _, ok := range []string{
-		`{"dialMode":"Spoof222.auto.chatgpt.com"}`,
-		`{"dialMode":"Spoof222.record.17.chatgpt.com"}`,
+		`{"dialMode":"Decoy222.auto.chatgpt.com"}`,
+		`{"dialMode":"Decoy222.fullhello.17.chatgpt.com"}`,
 		// only a warning: the dial goes through another outbound
-		`{"dialMode":"Spoof222.auto.chatgpt.com","dialerProxy":"next"}`,
+		`{"dialMode":"Decoy222.auto.chatgpt.com","dialerProxy":"next"}`,
 	} {
 		if err := build(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
 		}
 	}
 	for _, bad := range []string{
-		`{"dialMode":"Spoof222.atuo.chatgpt.com"}`,
-		`{"dialMode":"spoof222.auto.chatgpt.com"}`,
-		`{"dialMode":"Spoof222.auto.chatgpt.com;oob.0"}`,
-		`{"dialMode":"Spoof222.auto.chatgpt.com","tcpFastOpen":true}`,
-		`{"dialMode":"Spoof222.auto.chatgpt.com","tcpMptcp":true}`,
+		`{"dialMode":"Decoy222.atuo.chatgpt.com"}`,
+		`{"dialMode":"decoy222.auto.chatgpt.com"}`,
+		`{"dialMode":"Decoy222.auto.chatgpt.com;oob.0"}`,
+		`{"dialMode":"Decoy222.auto.chatgpt.com","tcpFastOpen":true}`,
+		`{"dialMode":"Decoy222.auto.chatgpt.com","tcpMptcp":true}`,
 	} {
 		if err := build(bad); err == nil {
 			t.Errorf("%s must be refused when the config is built", bad)

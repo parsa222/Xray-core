@@ -143,15 +143,15 @@ func TestBuildDecoyPlan(t *testing.T) {
 				t.Fatalf("method %d (%s): the middlebox still reads the real name", method, plan.how)
 			}
 			switch plan.how {
-			case "record", "hello":
+			case "fullhello", "clienthello":
 				wellFormed(t, plan.decoy)
-				if sid := helloSessionID(plan.decoy); plan.how == "hello" && (sid == nil || bytes.Equal(sid, helloSessionID(appData))) {
+				if sid := helloSessionID(plan.decoy); plan.how == "clienthello" && (sid == nil || bytes.Equal(sid, helloSessionID(appData))) {
 					t.Fatal("hello: Read tells the decoy from the real ClientHello by its own session ID")
 				}
 				if nameOf(t, plan.decoy) != decoy {
 					t.Fatalf("%s: decoy names %q", plan.how, nameOf(t, plan.decoy))
 				}
-			case "sni":
+			case "hellostart":
 				if nameOf(t, plan.decoy) != decoy {
 					t.Fatalf("sni: decoy names %q", nameOf(t, plan.decoy))
 				}
@@ -198,20 +198,22 @@ func TestParse(t *testing.T) {
 		{"auto.chatgpt.com", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
 		{"17.a.b.example.com", decoyOption{method: decoyHello, mode: dropTTL, ttl: 17, decoy: "a.b.example.com"}},
 		{"auto-ipopt.chatgpt.com", decoyOption{method: decoyHello, noopFallback: true, decoy: "chatgpt.com"}},
-		{"sni.md5.chatgpt.com", decoyOption{method: decoySNI, mode: dropMD5, decoy: "chatgpt.com"}},
-		{"record.ipopt.chatgpt.com", decoyOption{method: decoyRecord, mode: dropOptions, decoy: "chatgpt.com"}},
-		{"name.255.chatgpt.com", decoyOption{method: decoyName, mode: dropTTL, ttl: 255, decoy: "chatgpt.com"}},
-		{"hello.auto.hello.com", decoyOption{method: decoyHello, decoy: "hello.com"}},
+		{"hellostart.md5.chatgpt.com", decoyOption{method: decoySNI, mode: dropMD5, decoy: "chatgpt.com"}},
+		{"fullhello.ipopt.chatgpt.com", decoyOption{method: decoyRecord, mode: dropOptions, decoy: "chatgpt.com"}},
+		{"hostname.255.chatgpt.com", decoyOption{method: decoyName, mode: dropTTL, ttl: 255, decoy: "chatgpt.com"}},
+		{"clienthello.auto.hello.com", decoyOption{method: decoyHello, decoy: "hello.com"}},
+		{"strict.fullhello.17.chatgpt.com", decoyOption{method: decoyRecord, mode: dropTTL, ttl: 17, strict: true, decoy: "chatgpt.com"}},
+		{"strict.auto.chatgpt.com", decoyOption{method: decoyHello, strict: true, decoy: "chatgpt.com"}},
 		{"auto.ChatGPT.COM", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
 		// a name that starts like a method or a drop is still a name, after the drop
-		{"auto.sni.md5.example.com", decoyOption{method: decoyHello, decoy: "sni.md5.example.com"}},
+		{"auto.hostname.md5.example.com", decoyOption{method: decoyHello, decoy: "hostname.md5.example.com"}},
 	} {
 		got, ok := Parse(c.spec)
-		if !ok || got.method != c.want.method || got.mode != c.want.mode || got.ttl != c.want.ttl || got.noopFallback != c.want.noopFallback || got.decoy != c.want.decoy {
+		if !ok || got.method != c.want.method || got.mode != c.want.mode || got.ttl != c.want.ttl || got.noopFallback != c.want.noopFallback || got.strict != c.want.strict || got.decoy != c.want.decoy {
 			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
 		}
 	}
-	for _, bad := range []string{"", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "sni.a.com", "sni", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
+	for _, bad := range []string{"", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "hellostart.a.com", "hellostart", "hello.auto.a.com", "sni.auto.a.com", "strict", "strict.auto", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
 		if _, ok := Parse(bad); ok {
 			t.Errorf("%q must be refused", bad)
 		}
@@ -223,7 +225,7 @@ func TestParse(t *testing.T) {
 func TestRecordPlanLeavesATail(t *testing.T) {
 	h := hello(t, "blocked-site.example.org")
 	plan, ok, err := buildDecoyPlan(h, &decoyOption{method: decoyRecord, decoy: "ok.example.com"})
-	if err != nil || !ok || plan.how != "record" {
+	if err != nil || !ok || plan.how != "fullhello" {
 		t.Fatalf("plan %q ok %v err %v", plan.how, ok, err)
 	}
 	if len(plan.tail) != 1 || len(plan.real) != len(plan.decoy) {
@@ -236,5 +238,28 @@ func TestRecordPlanLeavesATail(t *testing.T) {
 	}
 	if !bytes.Equal(reassemble(t, append(append([]byte{}, plan.real...), plan.tail...)), reassemble(t, h)) {
 		t.Fatal("the real stream changed")
+	}
+}
+
+func TestSecondHelloAt(t *testing.T) {
+	h := hello(t, "blocked-site.example.org")
+	ccs := []byte{0x14, 3, 3, 0, 1, 1}
+	for _, c := range []struct {
+		p    []byte
+		want int
+	}{
+		{h, 0},
+		{append(append([]byte{}, ccs...), h...), 6},
+		{ccs, -1},
+		{append(append([]byte{}, ccs...), 0x17, 3, 3, 0, 2, 1, 2), -1},
+		{[]byte{0x16, 3, 3, 0, 4, 0x10, 0, 0, 0}, -1},
+		{nil, -1},
+	} {
+		if got := secondHelloAt(c.p); got != c.want {
+			t.Errorf("% x...: got %d, want %d", c.p[:min(len(c.p), 8)], got, c.want)
+		}
+	}
+	if !isChangeCipherSpec(ccs) || isChangeCipherSpec(h) {
+		t.Error("isChangeCipherSpec")
 	}
 }

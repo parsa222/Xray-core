@@ -4,16 +4,16 @@ import "testing"
 
 func TestParseDialModeFakeSni(t *testing.T) {
 	// the option's own forms are tested in package decoy
-	for _, in := range []string{"Spoof222.auto.chatgpt.com", "Spoof222.17.a.b.example.com", "Spoof222.record.md5.chatgpt.com"} {
+	for _, in := range []string{"Decoy222.auto.chatgpt.com", "Decoy222.17.a.b.example.com", "Decoy222.fullhello.md5.chatgpt.com"} {
 		if opts, err := parseDialMode(in); err != nil || opts.fakeSni == nil {
 			t.Errorf("%s: %+v, %v", in, opts, err)
 		}
 	}
 	for _, bad := range []string{
-		"Spoof222", "Spoof222.auto", "Spoof222.auto.", "Spoof222.0.a.com", "Spoof222.256.a.com",
-		"Spoof222.fast.a.com", "Spoof222.auto.1.2.3.4", "Spoof222.auto.a.com.", "Spoof222.auto.a b.com",
+		"Decoy222", "Decoy222.auto", "Decoy222.auto.", "Decoy222.0.a.com", "Decoy222.256.a.com",
+		"Decoy222.fast.a.com", "Decoy222.auto.1.2.3.4", "Decoy222.auto.a.com.", "Decoy222.auto.a b.com",
 		// acts on the same first write as oob and ttl
-		"Spoof222.auto.a.com;oob.0", "ttl.1;Spoof222.auto.a.com", "Spoof222.auto.a.com;Spoof222.5.b.com",
+		"Decoy222.auto.a.com;oob.0", "ttl.1;Decoy222.auto.a.com", "Decoy222.auto.a.com;Decoy222.5.b.com",
 	} {
 		if _, err := parseDialMode(bad); err == nil {
 			t.Errorf("%s must be refused", bad)

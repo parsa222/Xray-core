@@ -268,7 +268,7 @@ func TestDecoyLab(t *testing.T) {
 			if !strings.Contains(b, "server hop 4 ") || !strings.Contains(b, "sent with TTL 2") {
 				t.Fatalf("%s: want the measured hop 4 and TTL 2 in\n%s", name, b)
 			}
-			_, hop, _ := strings.Cut(b, "Spoof222: server hop")
+			_, hop, _ := strings.Cut(b, "Decoy222: server hop")
 			hop, _, _ = strings.Cut(hop, "\n")
 			t.Log(name, ": server hop", hop)
 		}

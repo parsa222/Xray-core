@@ -37,21 +37,15 @@ const dialModeSeparator = ";"
 // combined with "oob4"/"oob6", nor "ttl" with "ttl4"/"ttl6", e.g. "oob4.0,0;oob6.5,_,8"
 // sends oob.0,0 on IPv4 and oob.5,_,8 on IPv6.
 //
-// "Spoof222.[<method>.]<drop>.<name>" sends, before the first write (a TLS ClientHello), a
-// decoy whose SNI is <name> and that reaches the middlebox but dies before the server; the
-// kernel's retransmission then carries the real ClientHello. Linux and Android, no root.
-//   - method: "hello" (default; a separate small ClientHello, the real one as two TLS
-//     records), "sni", "record" (the real ClientHello renamed) or "name" (the SNI bytes only)
-//   - drop: "auto" (a TTL measured per server), "auto-ipopt" (auto, or IPv4 options when no
-//     TTL can work), 1..255 (that TTL), "ipopt" (IPv4 options) or "md5" (TCP MD5 signature)
-//
-// "Spoof222.auto.chatgpt.com", "Spoof222.record.17.chatgpt.com", "Spoof222.sni.md5.chatgpt.com". It can't be combined with the "oob" or "ttl" options,
-// which act on the same first write, and it needs the whole ClientHello in that write: under
-// a finalmask that splits it (fragment with "tlshello") no decoy is sent. See package decoy.
+// "Decoy222.[strict.][<method>.]<drop>.<name>" sends, before a TLS ClientHello, a decoy whose
+// SNI is <name> and that reaches the middlebox but dies before the server; the kernel's
+// retransmission then carries the real ClientHello. Linux and Android, no root; see
+// decoy.Parse for the parts: "Decoy222.auto.chatgpt.com", "Decoy222.fullhello.17.chatgpt.com".
+// Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
 	oobDialModeName      = "oob"
 	ttlDialModeName      = "ttl"
-	spoof222DialModeName = "Spoof222"
+	decoy222DialModeName = "Decoy222"
 )
 
 // dialModePassthroughToken, in place of a value in a list, leaves the write at its
@@ -86,18 +80,18 @@ func (o dialModeOption) appliesTo(ipv6 bool) bool {
 	}
 }
 
-// dialModeOptions holds the parsed oob, ttl and Spoof222 options of a dialMode.
+// dialModeOptions holds the parsed oob, ttl and Decoy222 options of a dialMode.
 type dialModeOptions struct {
 	oob     []dialModeOption
 	ttl     []dialModeOption
 	fakeSni *decoy.Option
 }
 
-// CheckDialMode validates a dialMode that names "Spoof222" when the config is built, so a
+// CheckDialMode validates a dialMode that names "Decoy222" when the config is built, so a
 // typo fails the load and not every dial; any other value is passed through as before.
-// spoof reports a "Spoof222" option, which has needs of its own.
+// spoof reports a "Decoy222" option, which has needs of its own.
 func CheckDialMode(dialMode string) (spoof bool, err error) {
-	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(spoof222DialModeName)) {
+	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(decoy222DialModeName)) {
 		return false, nil
 	}
 	opts, err := parseDialMode(dialMode)
@@ -114,11 +108,11 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 	opts := &dialModeOptions{}
 	seen := map[string]bool{} // option name plus family, e.g. "oob", "ttl4"
 	for _, entry := range strings.Split(dialMode, dialModeSeparator) {
-		if value, ok := strings.CutPrefix(entry, spoof222DialModeName+"."); ok {
-			if opts.fakeSni, ok = decoy.Parse(value); !ok || seen[spoof222DialModeName] {
-				return nil, errors.New(`invalid dialMode, want "Spoof222.[hello|sni|record|name.]<auto|auto-ipopt|1..255|ipopt|md5>.<domain>" once: `, dialMode)
+		if value, ok := strings.CutPrefix(entry, decoy222DialModeName+"."); ok {
+			if opts.fakeSni, ok = decoy.Parse(value); !ok || seen[decoy222DialModeName] {
+				return nil, errors.New(`invalid dialMode, want "Decoy222.[hello|sni|record|name.]<auto|auto-ipopt|1..255|ipopt|md5>.<domain>" once: `, dialMode)
 			}
-			seen[spoof222DialModeName] = true
+			seen[decoy222DialModeName] = true
 			continue
 		}
 		name, family, list, ok := splitDialModeOption(entry)
@@ -150,7 +144,7 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 		}
 	}
 	if opts.fakeSni != nil && len(seen) > 1 {
-		return nil, errors.New(`dialMode: "Spoof222" can't be combined with "oob" or "ttl": `, dialMode)
+		return nil, errors.New(`dialMode: "Decoy222" can't be combined with "oob" or "ttl": `, dialMode)
 	}
 	return opts, nil
 }

@@ -49,8 +49,8 @@ type decoyConn struct {
 	opt  *decoyOption
 	ipv6 bool
 	ctx  context.Context
-	// started: the first Write was taken
-	started atomic.Bool
+	// phase: 0 before the first write, 1 until the write after it, then 2
+	phase atomic.Int32
 	// the decoy's TTL (0: another drop), its last stream byte, its send time
 	used, end int
 	sent      time.Time
@@ -66,7 +66,7 @@ type decoyConn struct {
 func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
 	sc, ok := conn.(syscall.Conn)
 	if !ok {
-		return nil, errors.New("Spoof222 needs the TCP connection itself")
+		return nil, errors.New("Decoy222 needs the TCP connection itself")
 	}
 	if raw, err := sc.SyscallConn(); err == nil {
 		fastOpen, protocol := 0, 0
@@ -75,11 +75,11 @@ func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
 			protocol, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PROTOCOL)
 		})
 		if fastOpen != 0 {
-			return nil, errors.New("Spoof222 can't be combined with tcpFastOpen")
+			return nil, errors.New("Decoy222 can't be combined with tcpFastOpen")
 		}
 		// an MPTCP socket takes no IP_TTL, IP_OPTIONS or TCP_MD5SIG
 		if protocol == unix.IPPROTO_MPTCP {
-			return nil, errors.New("Spoof222 can't be combined with tcpMptcp")
+			return nil, errors.New("Decoy222 can't be combined with tcpMptcp")
 		}
 	}
 	c := &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: context.Background()}
@@ -98,7 +98,7 @@ func (c *decoyConn) autoTTL() int {
 		if raw, err := c.Conn.(syscall.Conn).SyscallConn(); err == nil && addr != nil {
 			hop = measureHop(c.ctx, raw, addr, c.ipv6, c.opt.controllers)
 		}
-		errors.LogInfo(c.ctx, "Spoof222: server hop ", hop, " for ", c.key)
+		errors.LogInfo(c.ctx, "Decoy222: server hop ", hop, " for ", c.key)
 		return hop
 	})
 }
@@ -146,20 +146,46 @@ func (c *decoyConn) info(raw syscall.RawConn) (info *unix.TCPInfo, gone bool) {
 }
 
 func (c *decoyConn) Write(p []byte) (int, error) {
-	if !c.started.CompareAndSwap(false, true) {
-		return c.Conn.Write(p)
+	if c.phase.CompareAndSwap(0, 1) {
+		return c.spoof(p, 0, true)
 	}
-	plan, ok, err := buildDecoyPlan(p, c.opt)
+	if c.phase.Load() == 1 && !isChangeCipherSpec(p) {
+		c.phase.Store(2)
+		// the second ClientHello, after a HelloRetryRequest
+		if at := secondHelloAt(p); at >= 0 {
+			return c.spoof(p, at, false)
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+// unchanged sends p as it is, or with "strict" closes the connection.
+func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
+	if c.opt.strict {
+		c.Conn.Close()
+		return 0, errors.New("Decoy222 strict: connection to ", c.RemoteAddr(), " closed, ", why)
+	}
+	errors.LogWarning(c.ctx, "Decoy222: ", why, " for ", c.RemoteAddr(), ", sent unchanged")
+	return c.Conn.Write(p)
+}
+
+// spoof sends p with a decoy for the ClientHello at p[skip:]. Only the first one is watched.
+func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
+	plan, ok, err := buildDecoyPlan(p[skip:], c.opt)
 	if err != nil {
 		return 0, err
 	}
 	if !ok {
-		errors.LogWarning(c.ctx, "Spoof222: the first write to ", c.RemoteAddr(), " is no whole TLS ClientHello with a server name (a mask above split or prefixed it?), sent unchanged")
-		return c.Conn.Write(p)
+		return c.unchanged(p, "the write is no whole TLS ClientHello with a server name (a mask above split or prefixed it?)")
 	}
+	fallback := strings.Contains(plan.how, "(")
+	if fallback && c.opt.strict {
+		return c.unchanged(p, "the decoy would be "+plan.how)
+	}
+	plan.pre = append(p[:skip:skip], plan.pre...)
 	sc, isSyscall := c.Conn.(syscall.Conn)
 	if !isSyscall {
-		return 0, errors.New("Spoof222: the connection has no socket")
+		return 0, errors.New("Decoy222: the connection has no socket")
 	}
 	raw, err := sc.SyscallConn()
 	if err != nil {
@@ -168,8 +194,7 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 	addr, _ := c.RemoteAddr().(*net.TCPAddr)
 	drop := c.pickDrop()
 	if !drop.usable(c.ipv6) {
-		errors.LogWarning(c.ctx, "Spoof222: no way to drop the decoy is known for ", c.RemoteAddr(), ", sent unchanged")
-		return c.Conn.Write(p)
+		return c.unchanged(p, "no way to drop the decoy is known")
 	}
 	start := tcpInfo(raw)
 	sent := 0
@@ -180,33 +205,33 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 			return sent, err
 		}
 	}
-	c.used, c.end, c.sent = drop.ttl, len(plan.pre)+len(plan.real), time.Now()
-	if c.opt.mode == dropAuto && drop.kind == dropTTL {
-		// set before the send: the server's answer can arrive before decoySend returns.
-		// Not when the decoy carries the real session ID (methods sni and record).
-		if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
-			c.sid.Store(&sid)
+	if first {
+		c.used, c.end, c.sent = drop.ttl, len(plan.pre)+len(plan.real), time.Now()
+		if c.opt.mode == dropAuto && drop.kind == dropTTL {
+			// set before the send: the answer can arrive before decoySend returns
+			if sid := helloSessionID(plan.decoy); sid != nil && !bytes.Equal(sid, helloSessionID(p)) {
+				c.sid.Store(&sid)
+			}
 		}
 	}
 	if err := decoySend(raw, addr, plan.real, plan.decoy, drop, c.ipv6); err != nil {
-		// callers log only "connection ends": say why (for example a kernel without TCP MD5)
-		errors.LogWarning(c.ctx, "Spoof222: connection to ", c.RemoteAddr(), " closed: ", err)
+		errors.LogWarning(c.ctx, "Decoy222: connection to ", c.RemoteAddr(), " closed: ", err)
 		c.Conn.Close()
 		return sent, err
 	}
 	sent += len(plan.real)
-	if strings.Contains(plan.how, "(") {
-		// a fallback: its decoy may show a random name and not the configured one
-		errors.LogWarning(c.ctx, "Spoof222: fell back to ", plan.how, " for ", c.RemoteAddr(), ", decoy sent with ", drop)
+	if fallback {
+		errors.LogWarning(c.ctx, "Decoy222: fell back to ", plan.how, " for ", c.RemoteAddr(), ", decoy sent with ", drop)
 	} else {
-		errors.LogDebug(c.ctx, "Spoof222: ", plan.how, " decoy sent with ", drop)
+		errors.LogDebug(c.ctx, "Decoy222: ", plan.how, " decoy sent with ", drop)
 	}
-	go c.watchDecoy(raw, start, drop, len(plan.real))
+	if first {
+		go c.watchDecoy(raw, start, drop, len(plan.real))
+	}
 	if len(plan.tail) > 0 {
 		n, err := c.Conn.Write(plan.tail)
 		sent += n
 		if err != nil {
-			// a re-framed plan sends more bytes than p holds
 			return min(sent, len(p)), err
 		}
 	}
@@ -222,7 +247,7 @@ func (c *decoyConn) Read(p []byte) (int, error) {
 	if n > 0 {
 		if sid := c.sid.Swap(nil); sid != nil {
 			if bytes.Equal(helloSessionID(p[:n]), *sid) {
-				errors.LogWarning(c.ctx, "Spoof222: ", c.RemoteAddr(), " answered the decoy ClientHello, its TTL is too high")
+				errors.LogWarning(c.ctx, "Decoy222: ", c.RemoteAddr(), " answered the decoy ClientHello, its TTL is too high")
 				c.reportReached(dropTTL)
 			}
 		}
@@ -301,12 +326,12 @@ func (c *decoyConn) watchDecoy(raw syscall.RawConn, before *unix.TCPInfo, drop d
 		if info.Bytes_acked-before.Bytes_acked >= uint64(c.end) {
 			o := classify(before, info)
 			if o == outcomeReached {
-				errors.LogWarning(c.ctx, "Spoof222: the ", n, " byte decoy sent with ", drop, " reached ", c.RemoteAddr(), ", this connection carried the decoy")
+				errors.LogWarning(c.ctx, "Decoy222: the ", n, " byte decoy sent with ", drop, " reached ", c.RemoteAddr(), ", this connection carried the decoy")
 				if c.opt.mode == dropAuto {
 					c.reportReached(drop.kind)
 				}
 			} else {
-				errors.LogDebug(c.ctx, "Spoof222: the decoy sent with ", drop, " to ", c.RemoteAddr(), ": ", o)
+				errors.LogDebug(c.ctx, "Decoy222: the decoy sent with ", drop, " to ", c.RemoteAddr(), ": ", o)
 			}
 			return
 		}
@@ -347,7 +372,7 @@ func (c *decoyConn) verdict(raw syscall.RawConn, before, info *unix.TCPInfo) {
 				(info.Bytes_acked-before.Bytes_acked >= uint64(c.end) || time.Since(c.sent) < time.Second) {
 				return
 			}
-			errors.LogInfo(c.ctx, "Spoof222: ", c.RemoteAddr(), " sent no data after the decoy, closed: ", closed)
+			errors.LogInfo(c.ctx, "Decoy222: ", c.RemoteAddr(), " sent no data after the decoy, closed: ", closed)
 			ttls.failed(c.key, c.used)
 			return
 		}
@@ -367,11 +392,11 @@ type probeFD int
 func (p probeFD) Control(f func(fd uintptr)) error { f(uintptr(p)); return nil }
 
 func (p probeFD) Read(func(fd uintptr) bool) error {
-	return errors.New("Spoof222: a hop probe is not read")
+	return errors.New("Decoy222: a hop probe is not read")
 }
 
 func (p probeFD) Write(func(fd uintptr) bool) error {
-	return errors.New("Spoof222: a hop probe is not written")
+	return errors.New("Decoy222: a hop probe is not written")
 }
 
 // measureHop returns the server hop: the lowest TTL whose SYN to remote completes, 0 when
@@ -445,7 +470,7 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 			if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
 				if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
 					// an unmarked probe could take another route
-					errors.LogWarning(ctx, "Spoof222: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
+					errors.LogWarning(ctx, "Decoy222: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
 				}
 			}
 			if err == nil && dev != "" {
@@ -575,16 +600,16 @@ func (d decoyDrop) apply(fd int, ip net.IP, ipv6 bool) (socketState, error) {
 		return st, unix.SetsockoptInt(fd, level, opt, d.ttl)
 	case dropOptions:
 		if ipv6 {
-			return st, errors.New("Spoof222: IP options can't drop an IPv6 packet")
+			return st, errors.New("Decoy222: IP options can't drop an IPv6 packet")
 		}
 		return st, unix.SetsockoptString(fd, unix.IPPROTO_IP, unix.IP_OPTIONS, string(ipOptionNops))
 	case dropMD5:
 		if ip == nil {
-			return st, errors.New("Spoof222: TCP MD5 needs the server address")
+			return st, errors.New("Decoy222: TCP MD5 needs the server address")
 		}
 		return st, setMD5(fd, ip, md5Key)
 	}
-	return st, errors.New("Spoof222: no way to drop the decoy is known for this server")
+	return st, errors.New("Decoy222: no way to drop the decoy is known for this server")
 }
 
 func (d decoyDrop) restore(fd int, ip net.IP, ipv6 bool, st socketState) error {
@@ -612,7 +637,7 @@ func withDrop(raw syscall.RawConn, addr *net.TCPAddr, drop decoyDrop, ipv6 bool,
 		return err
 	}
 	if ctlErr != nil {
-		return errors.New("Spoof222: failed to set up ", drop).Base(ctlErr)
+		return errors.New("Decoy222: failed to set up ", drop).Base(ctlErr)
 	}
 	// restore at once: a retransmit must carry the swapped-in real bytes with the normal TTL
 	sendErr := send()
@@ -624,14 +649,14 @@ func withDrop(raw syscall.RawConn, addr *net.TCPAddr, drop decoyDrop, ipv6 bool,
 		return sendErr
 	}
 	if rerr != nil {
-		return errors.New("Spoof222: failed to restore the socket after ", drop).Base(rerr)
+		return errors.New("Decoy222: failed to restore the socket after ", drop).Base(rerr)
 	}
 	return nil
 }
 
 func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop decoyDrop, ipv6 bool) error {
 	if len(real) != len(decoy) || len(real) == 0 {
-		return errors.New("Spoof222: internal error, the decoy and the real bytes differ in length")
+		return errors.New("Decoy222: internal error, the decoy and the real bytes differ in length")
 	}
 	buf, err := newDecoyBuffer(decoy)
 	if err != nil {
@@ -651,7 +676,7 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 		}
 		if !waitSent(raw, settle) {
 			// still queued: overwritten now, the real bytes would leave with the decoy's TTL
-			return errors.New("Spoof222: the decoy was not sent within ", decoyQueueWait, ", connection closed")
+			return errors.New("Decoy222: the decoy was not sent within ", decoyQueueWait, ", connection closed")
 		}
 		copy(buf.mem, real)
 		return nil
@@ -682,22 +707,22 @@ func newDecoyBuffer(decoy []byte) (*decoyBuffer, error) {
 			}
 			if err != nil {
 				b.close()
-				return nil, errors.New("Spoof222: memfd setup failed").Base(err)
+				return nil, errors.New("Decoy222: memfd setup failed").Base(err)
 			}
 			copy(b.mem, decoy)
 			return b, nil
 		}
 		decoyNoMemfd.Store(true)
-		errors.LogInfo(context.Background(), "Spoof222: memfd_create failed (", err, "), using vmsplice")
+		errors.LogInfo(context.Background(), "Decoy222: memfd_create failed (", err, "), using vmsplice")
 	}
 	mem, err := unix.Mmap(-1, 0, len(decoy), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED|unix.MAP_ANONYMOUS)
 	if err != nil {
-		return nil, errors.New("Spoof222: mmap failed").Base(err)
+		return nil, errors.New("Decoy222: mmap failed").Base(err)
 	}
 	b.mem = mem
 	if err := unix.Pipe2(b.pipe[:], unix.O_CLOEXEC); err != nil {
 		b.close()
-		return nil, errors.New("Spoof222: pipe failed").Base(err)
+		return nil, errors.New("Decoy222: pipe failed").Base(err)
 	}
 	copy(b.mem, decoy)
 	return b, nil
@@ -741,7 +766,7 @@ func sendFile(raw syscall.RawConn, in, n int) error {
 		return err
 	}
 	if serr != nil {
-		return errors.New("Spoof222: sendfile failed").Base(serr)
+		return errors.New("Decoy222: sendfile failed").Base(serr)
 	}
 	return nil
 }
@@ -751,10 +776,10 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 	iov[0].SetLen(len(mem))
 	queued, err := unix.Vmsplice(pipe[1], iov, 0)
 	if err != nil {
-		return errors.New("Spoof222: vmsplice failed").Base(err)
+		return errors.New("Decoy222: vmsplice failed").Base(err)
 	}
 	if queued != len(mem) {
-		return errors.New("Spoof222: vmsplice queued ", queued, " of ", len(mem), " bytes")
+		return errors.New("Decoy222: vmsplice queued ", queued, " of ", len(mem), " bytes")
 	}
 	left := len(mem)
 	var serr error
@@ -776,7 +801,7 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 		return err
 	}
 	if serr != nil {
-		return errors.New("Spoof222: splice failed").Base(serr)
+		return errors.New("Decoy222: splice failed").Base(serr)
 	}
 	return nil
 }

@@ -40,6 +40,7 @@ type decoyOption struct {
 	mode         dropMode
 	ttl          int
 	noopFallback bool
+	strict       bool
 	// controllers set up the hop probe sockets as the dialer set up the real one
 	controllers []Controller
 }
@@ -47,24 +48,30 @@ type decoyOption struct {
 // Controller is a dialer controller, as net.Dialer.Control takes it.
 type Controller = func(network, address string, c syscall.RawConn) error
 
-// Option is a parsed "Spoof222" dialMode option.
+// Option is a parsed "Decoy222" dialMode option.
 type Option = decoyOption
 
 var (
-	methodNames = map[string]decoyMethod{"hello": decoyHello, "sni": decoySNI, "record": decoyRecord, "name": decoyName}
+	methodNames = map[string]decoyMethod{"clienthello": decoyHello, "hellostart": decoySNI, "fullhello": decoyRecord, "hostname": decoyName}
 	dropNames   = map[string]dropMode{"auto": dropAuto, "auto-ipopt": dropAuto, "ipopt": dropOptions, "md5": dropMD5}
 )
 
-// Parse reads what follows "Spoof222." in a dialMode: "[<method>.]<drop>.<name>".
-//   - method, how the decoy is built: hello (default, a separate small ClientHello), sni and
-//     record (the real ClientHello renamed), name (the SNI bytes only)
+// Parse reads what follows "Decoy222." in a dialMode: "[strict.][<method>.]<drop>.<name>".
+//   - strict: a connection that can't send the decoy as configured is closed, not sent unchanged
+//   - method, what the decoy replaces: clienthello (default, a separate small ClientHello),
+//     fullhello (the whole ClientHello, renamed), hellostart (the ClientHello up to the end
+//     of its server name, renamed), hostname (the server name bytes only)
 //   - drop, how the decoy dies before the server: auto (a TTL measured per server),
 //     auto-ipopt (auto, or IPv4 options when no TTL can work), 1..255 (that TTL), ipopt
-//     (IPv4 options), md5 (a TCP MD5 signature)
+//     (IPv4 options, no IPv6), md5 (a TCP MD5 signature)
 //   - name: the decoy SNI
 func Parse(spec string) (*Option, bool) {
 	o := &Option{method: decoyHello}
 	word, rest, _ := strings.Cut(spec, ".")
+	if word == "strict" {
+		o.strict = true
+		word, rest, _ = strings.Cut(rest, ".")
+	}
 	if m, ok := methodNames[word]; ok {
 		o.method = m
 		word, rest, _ = strings.Cut(rest, ".")
@@ -403,6 +410,23 @@ func freshHello(name string) ([]byte, error) {
 	return h, nil
 }
 
+func isChangeCipherSpec(p []byte) bool {
+	return len(p) == 6 && p[0] == 0x14 && p[3] == 0 && p[4] == 1
+}
+
+// secondHelloAt returns where a ClientHello record starts in p: 0, 6 after a
+// ChangeCipherSpec record, or -1.
+func secondHelloAt(p []byte) int {
+	at := 0
+	if len(p) > 6 && isChangeCipherSpec(p[:6]) {
+		at = 6
+	}
+	if len(p) > at+tlsRecordHeader && p[at] == tlsHandshakeRecord && p[at+tlsRecordHeader] == tlsClientHello {
+		return at
+	}
+	return -1
+}
+
 func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err error) {
 	start, end, found := sniSpan(data)
 	if !found {
@@ -418,11 +442,11 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 	}
 	switch o.method {
 	case decoyName:
-		return nameOnly("name"), true, nil
+		return nameOnly("hostname"), true, nil
 	case decoySNI, decoyRecord:
 		decoy, ferr := fakeSNIDecoy(data, start, end, o.decoy)
 		if ferr != nil {
-			return nameOnly("name (sni: " + ferr.Error() + ")"), true, nil
+			return nameOnly("hostname (hellostart: " + ferr.Error() + ")"), true, nil
 		}
 		if o.method == decoyRecord {
 			recEnd := tlsRecordEnd(data)
@@ -440,24 +464,24 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 					if len(framed) == n && one[n-1] == framed[n-1] {
 						n--
 					}
-					return decoyPlan{real: framed[:n], decoy: one[:n], tail: framed[n:], how: "record"}, true, nil
+					return decoyPlan{real: framed[:n], decoy: one[:n], tail: framed[n:], how: "fullhello"}, true, nil
 				}
 			}
-			return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "sni (record: no one record decoy)"}, true, nil
+			return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "hellostart (fullhello: no one record decoy)"}, true, nil
 		}
-		return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "sni"}, true, nil
+		return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "hellostart"}, true, nil
 	case decoyHello:
 		decoy, herr := freshHello(o.decoy)
 		if herr != nil {
 			// for example a Go runtime that may not use X25519
-			return nameOnly("name (hello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
+			return nameOnly("hostname (clienthello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
 		}
 		framed := tlsRecordSplit(data, len(decoy))
 		if framed == nil {
-			return nameOnly("name (hello: the ClientHello is not whole in the first write, or not longer than the decoy)"), true, nil
+			return nameOnly("hostname (clienthello: the ClientHello is not whole in the write, or not longer than the decoy)"), true, nil
 		}
 		n := len(decoy)
-		return decoyPlan{real: framed[:n], decoy: decoy, tail: framed[n:], how: "hello"}, true, nil
+		return decoyPlan{real: framed[:n], decoy: decoy, tail: framed[n:], how: "clienthello"}, true, nil
 	}
 	return decoyPlan{}, false, errors.New("unknown decoy method")
 }
