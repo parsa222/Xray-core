@@ -5,7 +5,6 @@ package decoy
 import (
 	"bytes"
 	"context"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -25,14 +24,21 @@ const (
 	decoyPoll      = time.Millisecond
 	decoyAckWait   = 5 * time.Second
 	decoySettle    = 5 * time.Millisecond
-	hopMost        = 32
+	// a lost SYN inflates the handshake's round trip to over a second: don't wait that long
+	decoySettleMost = 500 * time.Millisecond
+	// tried when no TTL of hopCoarse completes
+	hopLast = 30
 	// per-flow load balancing gives one server several path lengths (LTE: 14..17 while
-	// ICMP says 17): two flows per TTL find the short path more often, and the decoy must
-	// stay below it
-	hopTries  = 2
-	hopWait   = 2500 * time.Millisecond
-	hopSettle = 250 * time.Millisecond
+	// ICMP says 17): two flows per TTL in the fine round find the short path more often
+	hopFineTries = 2
+	// a round waits at most this long, and hopGrace at least for a lower TTL after the first
+	hopWait  = 2500 * time.Millisecond
+	hopGrace = 20 * time.Millisecond
 )
+
+// hopCoarse is the first round of the hop search: one SYN each. The second round probes
+// every TTL between the lowest that completed and the one before it.
+var hopCoarse = []int{4, 6, 12, 20, 24}
 
 var ipOptionNops = []byte{1, 1, 1, 1}
 
@@ -78,9 +84,9 @@ func newDecoyConn(conn net.Conn, opt *decoyOption) (net.Conn, error) {
 	}
 	c := &decoyConn{Conn: conn, opt: opt, ipv6: isIPv6(conn.RemoteAddr()), ctx: context.Background()}
 	if opt.mode == dropAuto {
+		// measured at the first write, once it is known to hold a ClientHello: a plain HTTP
+		// or split first write sends no decoy and needs no probes
 		c.key = ttlKey(conn.LocalAddr(), conn.RemoteAddr())
-		// measure while the caller sets up TLS
-		go c.autoTTL()
 	}
 	return c, nil
 }
@@ -148,7 +154,7 @@ func (c *decoyConn) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	if !ok {
-		errors.LogInfo(c.ctx, "Spoof222: the first write holds no TLS server name, sent unchanged")
+		errors.LogWarning(c.ctx, "Spoof222: the first write to ", c.RemoteAddr(), " is no whole TLS ClientHello with a server name (a mask above split or prefixed it?), sent unchanged")
 		return c.Conn.Write(p)
 	}
 	sc, isSyscall := c.Conn.(syscall.Conn)
@@ -369,14 +375,18 @@ func (p probeFD) Write(func(fd uintptr) bool) error {
 }
 
 // measureHop returns the server hop: the lowest TTL whose SYN to remote completes, 0 when
-// none does in hopWait, -1 when the real socket is closed already. The probes copy the mark,
-// the device and the local IP of the real socket, so they take its route, and never send data.
+// none does, -1 when the real socket is closed already. A server nearer than ttlNearest
+// reads as ttlNearest-1: no TTL is used there. Two rounds, about a dozen SYNs: hopCoarse,
+// then the TTLs between. The probes copy the mark, the device and the local IP of the real
+// socket, so they take its route, and never send data.
 func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, ipv6 bool, controllers []Controller) int {
 	var mark int
 	var dev string
 	var local unix.Sockaddr
+	var info *unix.TCPInfo
 	var err error
 	if cerr := raw.Control(func(fd uintptr) {
+		info, _ = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
 		if mark, err = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK); err == nil {
 			if dev, err = unix.GetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE); err == nil {
 				local, err = unix.Getsockname(int(fd))
@@ -404,71 +414,104 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 		network = "tcp6"
 	}
 	level, opt := ttlSockopt(ipv6)
-	fds := make([]int, 0, hopMost*hopTries)
-	defer func() {
-		for _, fd := range fds {
-			// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
-			_ = unix.SetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1})
-			unix.Close(fd)
-		}
-	}()
-	for i := range hopMost * hopTries {
-		ttl := i/hopTries + 1
-		fd, err := unix.Socket(family, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
-		if err != nil {
-			return 0
-		}
-		fds = append(fds, fd)
-		for _, ctl := range controllers {
-			if err = ctl(network, remote.String(), probeFD(fd)); err != nil {
+	// a probe that completes does so one round trip after it left: the real connection's
+	// handshake just measured that
+	wait := hopWait
+	if info != nil && info.Rtt > 0 {
+		wait = min(hopWait, 2*time.Duration(info.Rtt)*time.Microsecond+100*time.Millisecond)
+	}
+	// round sends one SYN per entry of ttls and returns the lowest TTL that completed
+	round := func(ttls []int) int {
+		fds := make([]int, 0, len(ttls))
+		defer func() {
+			for _, fd := range fds {
+				// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
+				_ = unix.SetsockoptLinger(fd, unix.SOL_SOCKET, unix.SO_LINGER, &unix.Linger{Onoff: 1})
+				unix.Close(fd)
+			}
+		}()
+		for _, ttl := range ttls {
+			fd, err := unix.Socket(family, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				return 0
+			}
+			fds = append(fds, fd)
+			for _, ctl := range controllers {
+				if err = ctl(network, remote.String(), probeFD(fd)); err != nil {
+					return 0
+				}
+			}
+			// a controller may have marked it already
+			if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
+				if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
+					// an unmarked probe could take another route
+					errors.LogWarning(ctx, "Spoof222: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
+				}
+			}
+			if err == nil && dev != "" {
+				err = unix.BindToDevice(fd, dev)
+			}
+			if err == nil {
+				err = unix.Bind(fd, local)
+			}
+			if err == nil {
+				err = unix.SetsockoptInt(fd, level, opt, ttl)
+			}
+			if err == nil && hopSocketHook != nil {
+				hopSocketHook(fd)
+			}
+			if err == nil {
+				err = unix.Connect(fd, to)
+			}
+			if err != nil && err != unix.EINPROGRESS {
 				return 0
 			}
 		}
-		// a controller may have marked it already
-		if got, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK); got != mark {
-			if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
-				// an unmarked probe could take another route
-				errors.LogWarning(ctx, "Spoof222: can't copy the socket mark ", mark, " to the hop probes (", err, "), the hop can't be measured: set a fixed ttl")
-			}
-		}
-		if err == nil && dev != "" {
-			err = unix.BindToDevice(fd, dev)
-		}
-		if err == nil {
-			err = unix.Bind(fd, local)
-		}
-		if err == nil {
-			err = unix.SetsockoptInt(fd, level, opt, ttl)
-		}
-		if err == nil && hopSocketHook != nil {
-			hopSocketHook(fd)
-		}
-		if err == nil {
-			err = unix.Connect(fd, to)
-		}
-		if err != nil && err != unix.EINPROGRESS {
-			return 0
+		return pollHop(fds, ttls, wait)
+	}
+	hop, below := round(hopCoarse), 0
+	if hop == 0 {
+		hop, below = round([]int{hopLast}), hopCoarse[len(hopCoarse)-1]
+	}
+	if hop == 0 {
+		return 0
+	}
+	for _, ttl := range hopCoarse {
+		if ttl < hop {
+			below = ttl
 		}
 	}
-	return pollHop(fds)
+	// the TTLs between; below ttlNearest only "nearer" matters, so one of them is enough
+	var fine []int
+	for ttl := max(below+1, ttlNearest-1); ttl < hop; ttl++ {
+		for range hopFineTries {
+			fine = append(fine, ttl)
+		}
+	}
+	if lower := round(fine); lower > 0 {
+		hop = lower
+	}
+	return hop
 }
 
-// pollHop returns the lowest TTL (fds[i] has TTL i/hopTries+1) whose connect completed. After the
-// first one it waits at most hopSettle for a lower one.
-func pollHop(fds []int) int {
+// pollHop returns the lowest TTL (fds[i] has ttls[i]) whose connect completed within wait, 0
+// when none did. All SYNs left together, so after the first completes a lower one is given
+// only a short grace.
+func pollHop(fds, ttls []int, wait time.Duration) int {
 	polls := make([]unix.PollFd, len(fds))
 	for i, fd := range fds {
 		polls[i] = unix.PollFd{Fd: int32(fd), Events: unix.POLLOUT}
 	}
 	hop := 0
-	deadline := time.Now().Add(hopWait)
+	start := time.Now()
+	deadline := start.Add(wait)
 	for {
-		lower := polls
-		if hop > 0 {
-			lower = polls[:(hop-1)*hopTries]
+		pending := false
+		for i, p := range polls {
+			pending = pending || p.Fd >= 0 && (hop == 0 || ttls[i] < hop)
 		}
 		left := time.Until(deadline)
-		if left <= 0 || !slices.ContainsFunc(lower, func(p unix.PollFd) bool { return p.Fd >= 0 }) {
+		if left <= 0 || !pending {
 			return hop
 		}
 		if _, err := unix.Poll(polls, int(left.Milliseconds())+1); err != nil && err != unix.EINTR {
@@ -479,11 +522,11 @@ func pollHop(fds []int) int {
 			if p.Fd < 0 || p.Revents == 0 {
 				continue
 			}
-			if e, err := unix.GetsockoptInt(int(p.Fd), unix.SOL_SOCKET, unix.SO_ERROR); err == nil && e == 0 && (hop == 0 || i/hopTries+1 < hop) {
-				if hop == 0 && time.Until(deadline) > hopSettle {
-					deadline = time.Now().Add(hopSettle)
+			if e, err := unix.GetsockoptInt(int(p.Fd), unix.SOL_SOCKET, unix.SO_ERROR); err == nil && e == 0 && (hop == 0 || ttls[i] < hop) {
+				if grace := max(hopGrace, time.Since(start)/4); hop == 0 && time.Until(deadline) > grace {
+					deadline = time.Now().Add(grace)
 				}
-				hop = i/hopTries + 1
+				hop = ttls[i]
 			}
 			p.Fd = -1
 		}
@@ -595,11 +638,18 @@ func decoySend(raw syscall.RawConn, addr *net.TCPAddr, real, decoy []byte, drop 
 		return err
 	}
 	defer buf.close()
+	// the decoy may still wait in a queue after the socket's memory is released (a virtual
+	// link, a shaper). The handshake crossed the same queues: its round trip plus the
+	// kernel's variation estimate covers them (the round trip alone lost 2 of 3 under load).
+	settle := decoySettle
+	if info := tcpInfo(raw); info != nil {
+		settle = min(max(settle, time.Duration(info.Rtt+info.Rttvar)*time.Microsecond), decoySettleMost)
+	}
 	return withDrop(raw, addr, drop, ipv6, func() error {
 		if err := buf.send(raw); err != nil {
 			return err
 		}
-		if !waitSent(raw) {
+		if !waitSent(raw, settle) {
 			// still queued: overwritten now, the real bytes would leave with the decoy's TTL
 			return errors.New("Spoof222: the decoy was not sent within ", decoyQueueWait, ", connection closed")
 		}
@@ -733,8 +783,8 @@ func spliceDecoy(raw syscall.RawConn, pipe [2]int, mem []byte) error {
 
 // waitSent returns once TCP sent everything queued and the driver freed every sent copy
 // (SK_MEMINFO_WMEM_ALLOC back to 0). Virtual devices such as veth free it before the peer
-// reads the pages, so a short settle follows. False: still queued after decoyQueueWait.
-func waitSent(raw syscall.RawConn) bool {
+// reads the pages, so settle follows. False: still queued after decoyQueueWait.
+func waitSent(raw syscall.RawConn, settle time.Duration) bool {
 	sent := waitUnsent(raw)
 	deadline := time.Now().Add(decoyQueueWait)
 	for wmemAlloc(raw) > 0 {
@@ -743,7 +793,7 @@ func waitSent(raw syscall.RawConn) bool {
 		}
 		time.Sleep(decoyPoll)
 	}
-	time.Sleep(decoySettle)
+	time.Sleep(settle)
 	return sent
 }
 

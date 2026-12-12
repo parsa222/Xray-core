@@ -1,10 +1,13 @@
 package decoy
 
 import (
+	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
 )
 
@@ -54,6 +57,8 @@ func (d decoyDrop) usable(ipv6 bool) bool {
 // time of the measurement, until its expiry, busy is open while a measurement runs.
 type ttlEntry struct {
 	hop, margin, fails int
+	// guessed: hop is a neighbour's, not measured for this server
+	guessed bool
 	// optionsBad: a decoy with IP options reached the server
 	optionsBad bool
 	at, until  time.Time
@@ -68,16 +73,38 @@ func (e *ttlEntry) ttl() int {
 }
 
 type ttlCache struct {
-	mu   sync.Mutex
-	m    map[string]*ttlEntry
+	mu sync.Mutex
+	m  map[string]*ttlEntry
+	// nets: the last measured hop per server network, the first guess for its other addresses
+	nets map[string]netHop
 	now  func() time.Time
 	wait time.Duration
+}
+
+type netHop struct {
+	hop int
+	at  time.Time
+}
+
+// netOf returns the network part of a key: the local IP and the server's /24 (IPv6: /48).
+func netOf(key string) string {
+	local, remote, found := strings.Cut(key, ">")
+	host, _, err := net.SplitHostPort(remote)
+	ip := net.ParseIP(host)
+	if !found || err != nil || ip == nil {
+		return ""
+	}
+	bits, size := 24, 32
+	if ip.To4() == nil {
+		bits, size = 48, 128
+	}
+	return local + ">" + ip.Mask(net.CIDRMask(bits, size)).String()
 }
 
 var ttls = newTTLCache()
 
 func newTTLCache() *ttlCache {
-	return &ttlCache{m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait}
+	return &ttlCache{nets: map[string]netHop{}, m: map[string]*ttlEntry{}, now: time.Now, wait: ttlWait}
 }
 
 // ttlKey names a path by the local IP (a new network is a new key) and the server IP:port.
@@ -121,6 +148,17 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 			delete(c.m, k)
 		}
 	}
+	network := netOf(key)
+	// a server never seen, with a measured neighbour: start from the neighbour's hop without
+	// probing. Wrong guesses stay with this server: a reach lowers only its TTL, and two
+	// failures make it measure for itself.
+	if h, ok := c.nets[network]; ok && e == nil && now.Sub(h.at) <= ttlLifetime {
+		e = &ttlEntry{hop: h.hop, margin: ttlMargin, guessed: true, at: now, until: now.Add(ttlLifetime)}
+		c.m[key] = e
+		c.mu.Unlock()
+		errors.LogInfo(context.Background(), "Spoof222: server hop ", h.hop, " for ", key, ", taken from ", network)
+		return e.ttl()
+	}
 	e = &ttlEntry{margin: margin, optionsBad: optionsBad, busy: make(chan struct{})}
 	c.m[key] = e
 	c.mu.Unlock()
@@ -136,6 +174,9 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 	case hop == 0:
 		// lost probes or a socket error: not a fact about the path
 		e.until = e.at.Add(ttlRetry)
+	}
+	if hop > 0 && network != "" {
+		c.nets[network] = netHop{hop: hop, at: e.at}
 	}
 	close(e.busy)
 	e.busy = nil
@@ -171,7 +212,10 @@ func (c *ttlCache) failed(key string, used int) {
 		e.fails++
 		if e.fails >= ttlFailLimit {
 			e.fails, e.margin = 0, max(e.margin-1, ttlMargin)
-			if retry := e.at.Add(ttlRetry); retry.Before(e.until) {
+			if retry := e.at.Add(ttlRetry); e.guessed {
+				// a guess that fails is measured on the next dial
+				e.until = time.Time{}
+			} else if retry.Before(e.until) {
 				e.until = retry
 			}
 		}

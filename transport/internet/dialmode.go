@@ -93,6 +93,20 @@ type dialModeOptions struct {
 	fakeSni *decoy.Option
 }
 
+// CheckDialMode validates a dialMode that names "Spoof222" when the config is built, so a
+// typo fails the load and not every dial; any other value is passed through as before.
+// spoof reports a "Spoof222" option, which has needs of its own.
+func CheckDialMode(dialMode string) (spoof bool, err error) {
+	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(spoof222DialModeName)) {
+		return false, nil
+	}
+	opts, err := parseDialMode(dialMode)
+	if err != nil {
+		return false, err
+	}
+	return opts.fakeSni != nil, nil
+}
+
 // parseDialMode splits a dialMode into its ";"-separated options and parses each. Within
 // the oob options, and within the ttl options, the unfiltered form can't be combined with
 // the IPv4/IPv6 forms, and each IP family can carry at most one option.

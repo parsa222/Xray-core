@@ -1,6 +1,7 @@
 package decoy
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
@@ -70,12 +71,13 @@ func Parse(spec string) (*Option, bool) {
 	}
 	if mode, ok := dropNames[word]; ok {
 		o.mode, o.noopFallback = mode, word == "auto-ipopt"
-	} else if ttl, err := strconv.Atoi(word); err == nil && ttl >= 1 && ttl <= 255 {
+	} else if ttl, err := strconv.Atoi(word); err == nil && ttl >= 1 && ttl <= 255 && strconv.Itoa(ttl) == word {
 		o.mode, o.ttl = dropTTL, ttl
 	} else {
 		return nil, false
 	}
-	if o.decoy = rest; !ValidName(rest) {
+	// lower case: a filter may compare the name byte by byte
+	if o.decoy = strings.ToLower(rest); !ValidName(rest) {
 		return nil, false
 	}
 	return o, true
@@ -407,7 +409,12 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 		return decoyPlan{}, false, nil
 	}
 	nameOnly := func(how string) decoyPlan {
-		return decoyPlan{pre: data[:start], real: data[start:end], decoy: hostDecoy(end-start, o.decoy), tail: data[end:], how: how}
+		decoy := hostDecoy(end-start, o.decoy)
+		// "(...)" in how is logged as a warning
+		if !bytes.HasSuffix(decoy, []byte(o.decoy)) {
+			how += " (a random name: " + o.decoy + " does not fit the " + strconv.Itoa(end-start) + " bytes of the real one)"
+		}
+		return decoyPlan{pre: data[:start], real: data[start:end], decoy: decoy, tail: data[end:], how: how}
 	}
 	switch o.method {
 	case decoyName:
@@ -428,7 +435,12 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 				whole := append(append([]byte{}, decoy...), data[end:recEnd]...)
 				if one := growHello(whole, end, tlsRecordHeader); framed != nil && one != nil {
 					n := len(one)
-					return decoyPlan{real: framed[:n], decoy: one, tail: framed[n:], how: "record"}, true, nil
+					// the last byte, the same in both, goes out after the decoy: with data in flight
+					// behind the lost decoy the kernel resends at once, not after its 200 ms timer
+					if len(framed) == n && one[n-1] == framed[n-1] {
+						n--
+					}
+					return decoyPlan{real: framed[:n], decoy: one[:n], tail: framed[n:], how: "record"}, true, nil
 				}
 			}
 			return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "sni (record: no one record decoy)"}, true, nil
@@ -437,7 +449,8 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 	case decoyHello:
 		decoy, herr := freshHello(o.decoy)
 		if herr != nil {
-			return decoyPlan{}, false, errors.New("decoy hello: failed to build the decoy ClientHello").Base(herr)
+			// for example a Go runtime that may not use X25519
+			return nameOnly("name (hello: no decoy ClientHello, " + herr.Error() + ")"), true, nil
 		}
 		framed := tlsRecordSplit(data, len(decoy))
 		if framed == nil {

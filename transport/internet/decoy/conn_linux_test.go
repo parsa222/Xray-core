@@ -51,8 +51,8 @@ func loopbackConn(t *testing.T, d *net.Dialer) (net.Listener, net.Conn, syscall.
 
 func TestMeasureHopLoopback(t *testing.T) {
 	ln, _, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != 1 {
-		t.Fatalf("got hop %d, want 1", hop)
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != ttlNearest-1 {
+		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
 	}
 }
 
@@ -76,8 +76,8 @@ func TestMeasureHopClosesEverySocket(t *testing.T) {
 	if hop := measureHop(context.Background(), raw, refused, false, nil); hop != 0 {
 		t.Fatalf("a closed port: got hop %d, want 0", hop)
 	}
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != 1 {
-		t.Fatalf("got hop %d, want 1", hop)
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != ttlNearest-1 {
+		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
 	}
 	if after := openFDs(t); after != before {
 		t.Fatalf("%d fds open before, %d after", before, after)
@@ -94,11 +94,11 @@ func TestMeasureHopRunsTheDialerControllers(t *testing.T) {
 		})
 	}}
 	ln, _, raw := loopbackConn(t, &net.Dialer{})
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, controllers); hop != 1 {
-		t.Fatalf("got hop %d, want 1", hop)
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, controllers); hop != ttlNearest-1 {
+		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
 	}
-	if probes.Load() != hopMost*hopTries {
-		t.Fatalf("the controllers saw %d probes, want %d", probes.Load(), hopMost*hopTries)
+	if want := int32(len(hopCoarse) + hopFineTries); probes.Load() != want {
+		t.Fatalf("the controllers saw %d probes, want %d", probes.Load(), want)
 	}
 }
 
@@ -125,11 +125,11 @@ func TestMeasureHopCopiesSocketRoute(t *testing.T) {
 			t.Errorf("probe %d: mark %#x, device %q, local %+v", probes, mark, dev, sa)
 		}
 	}
-	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != 1 {
-		t.Fatalf("got hop %d, want 1", hop)
+	if hop := measureHop(context.Background(), raw, ln.Addr().(*net.TCPAddr), false, nil); hop != ttlNearest-1 {
+		t.Fatalf("got hop %d, want %d (nearer than ttlNearest)", hop, ttlNearest-1)
 	}
-	if probes != hopMost*hopTries {
-		t.Fatalf("%d probes, want %d", probes, hopMost*hopTries)
+	if want := len(hopCoarse) + hopFineTries; probes != want {
+		t.Fatalf("%d probes, want %d", probes, want)
 	}
 }
 

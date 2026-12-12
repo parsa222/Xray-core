@@ -22,6 +22,9 @@ var (
 	effectiveSystemDialer SystemDialer = &DefaultSystemDialer{}
 )
 
+// spoofUDPWarning: said once, a freedom outbound dials UDP all the time.
+var spoofUDPWarning sync.Once
+
 type SystemDialer interface {
 	Dial(ctx context.Context, source net.Address, destination net.Destination, sockopt *SocketConfig) (net.Conn, error)
 	DestIpAddress() net.IP
@@ -69,6 +72,11 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 	}
 
 	// Spoof222: a decoy ClientHello ahead of the first write, see package decoy.
+	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network != net.Network_TCP {
+		spoofUDPWarning.Do(func() {
+			errors.LogWarning(ctx, `dialMode "Spoof222" acts on TCP only: UDP and QUIC connections (h3, Hysteria) are sent as they are`)
+		})
+	}
 	if dialOpts != nil && dialOpts.fakeSni != nil && dest.Network == net.Network_TCP {
 		ControllersLock.Lock()
 		controllers := slices.Clone(Controllers)

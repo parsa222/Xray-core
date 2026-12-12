@@ -202,6 +202,7 @@ func TestParse(t *testing.T) {
 		{"record.ipopt.chatgpt.com", decoyOption{method: decoyRecord, mode: dropOptions, decoy: "chatgpt.com"}},
 		{"name.255.chatgpt.com", decoyOption{method: decoyName, mode: dropTTL, ttl: 255, decoy: "chatgpt.com"}},
 		{"hello.auto.hello.com", decoyOption{method: decoyHello, decoy: "hello.com"}},
+		{"auto.ChatGPT.COM", decoyOption{method: decoyHello, decoy: "chatgpt.com"}},
 		// a name that starts like a method or a drop is still a name, after the drop
 		{"auto.sni.md5.example.com", decoyOption{method: decoyHello, decoy: "sni.md5.example.com"}},
 	} {
@@ -210,9 +211,30 @@ func TestParse(t *testing.T) {
 			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
 		}
 	}
-	for _, bad := range []string{"", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "sni.a.com", "sni", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com"} {
+	for _, bad := range []string{"", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "sni.a.com", "sni", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
 		if _, ok := Parse(bad); ok {
 			t.Errorf("%q must be refused", bad)
 		}
+	}
+}
+
+// With nothing after the ClientHello, record keeps its last byte out of the decoy: sent
+// after it, that byte lets the kernel resend the lost decoy at once.
+func TestRecordPlanLeavesATail(t *testing.T) {
+	h := hello(t, "blocked-site.example.org")
+	plan, ok, err := buildDecoyPlan(h, &decoyOption{method: decoyRecord, decoy: "ok.example.com"})
+	if err != nil || !ok || plan.how != "record" {
+		t.Fatalf("plan %q ok %v err %v", plan.how, ok, err)
+	}
+	if len(plan.tail) != 1 || len(plan.real) != len(plan.decoy) {
+		t.Fatalf("tail %d bytes, real %d, decoy %d", len(plan.tail), len(plan.real), len(plan.decoy))
+	}
+	seen := append(append([]byte{}, plan.decoy...), plan.tail...)
+	wellFormed(t, seen)
+	if nameOf(t, seen) != "ok.example.com" {
+		t.Fatalf("the middlebox reads %q", nameOf(t, seen))
+	}
+	if !bytes.Equal(reassemble(t, append(append([]byte{}, plan.real...), plan.tail...)), reassemble(t, h)) {
+		t.Fatal("the real stream changed")
 	}
 }
