@@ -2,6 +2,7 @@ package decoy
 
 import (
 	"bytes"
+	"encoding/hex"
 	"strings"
 	"testing"
 )
@@ -190,6 +191,25 @@ func TestDecoyHelloIsFreshPerConnection(t *testing.T) {
 	}
 }
 
+func TestHexPlan(t *testing.T) {
+	hello, err := freshHello("real.example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, _ := Parse("hex.auto." + hex.EncodeToString([]byte("GET / HTTP/1.1\r\nHost: a.com\r\n\r\n")))
+	plan, ok, err := buildDecoyPlan(hello, o)
+	if !ok || err != nil || len(plan.real) != len(o.raw) || !bytes.Equal(plan.decoy, o.raw) || u16(plan.real, 3) != len(o.raw)-tlsRecordHeader {
+		t.Fatalf("plan %+v, %v, %v", plan, ok, err)
+	}
+	if len(plan.real)+len(plan.tail) != len(hello)+tlsRecordHeader {
+		t.Fatal("the real bytes are not the hello in two records")
+	}
+	o.raw = make([]byte, len(hello))
+	if _, ok, _ := buildDecoyPlan(hello, o); ok {
+		t.Fatal("a decoy as long as the hello must not be planned")
+	}
+}
+
 func TestParse(t *testing.T) {
 	for _, c := range []struct {
 		spec string
@@ -213,7 +233,10 @@ func TestParse(t *testing.T) {
 			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
 		}
 	}
-	for _, bad := range []string{"", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "hellostart.a.com", "hellostart", "hello.auto.a.com", "sni.auto.a.com", "strict", "strict.auto", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
+	if o, ok := Parse("hex.17.474554202F20"); !ok || o.method != decoyHex || string(o.raw) != "GET / " {
+		t.Errorf("hex: got %+v, %v", o, ok)
+	}
+	for _, bad := range []string{"hex.auto.4745542", "hex.auto.4745542F20", "hex.auto.chatgpt.com", "hex.auto.", "", "auto", "auto.", "chatgpt.com", "0.a.com", "256.a.com", "fast.a.com", "hellostart.a.com", "hellostart", "hello.auto.a.com", "sni.auto.a.com", "strict", "strict.auto", "auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "md5", "HELLO.auto.a.com", "+5.a.com", "017.a.com"} {
 		if _, ok := Parse(bad); ok {
 			t.Errorf("%q must be refused", bad)
 		}

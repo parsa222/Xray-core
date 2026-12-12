@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	gonet "net"
 	"strconv"
@@ -23,6 +24,7 @@ const (
 	decoyName
 	decoyRecord
 	decoyHello
+	decoyHex
 )
 
 type dropMode int
@@ -37,6 +39,7 @@ const (
 type decoyOption struct {
 	method       decoyMethod
 	decoy        string
+	raw          []byte
 	mode         dropMode
 	ttl          int
 	noopFallback bool
@@ -52,7 +55,7 @@ type Controller = func(network, address string, c syscall.RawConn) error
 type Option = decoyOption
 
 var (
-	methodNames = map[string]decoyMethod{"clienthello": decoyHello, "hellostart": decoySNI, "fullhello": decoyRecord, "hostname": decoyName}
+	methodNames = map[string]decoyMethod{"clienthello": decoyHello, "hellostart": decoySNI, "fullhello": decoyRecord, "hostname": decoyName, "hex": decoyHex}
 	dropNames   = map[string]dropMode{"auto": dropAuto, "auto-ipopt": dropAuto, "ipopt": dropOptions, "md5": dropMD5}
 )
 
@@ -60,11 +63,12 @@ var (
 //   - strict: a connection that can't send the decoy as configured is closed, not sent unchanged
 //   - method, what the decoy replaces: clienthello (default, a separate small ClientHello),
 //     fullhello (the whole ClientHello, renamed), hellostart (the ClientHello up to the end
-//     of its server name, renamed), hostname (the server name bytes only)
+//     of its server name, renamed), hostname (the server name bytes only), hex (like
+//     clienthello, the decoy being the given bytes)
 //   - drop, how the decoy dies before the server: auto (a TTL measured per server),
 //     auto-ipopt (auto, or IPv4 options when no TTL can work), 1..255 (that TTL), ipopt
 //     (IPv4 options, no IPv6), md5 (a TCP MD5 signature)
-//   - name: the decoy SNI
+//   - name: the decoy SNI; with the method hex, the decoy's own bytes in hex (6 or more)
 func Parse(spec string) (*Option, bool) {
 	o := &Option{method: decoyHello}
 	word, rest, _ := strings.Cut(spec, ".")
@@ -82,6 +86,11 @@ func Parse(spec string) (*Option, bool) {
 		o.mode, o.ttl = dropTTL, ttl
 	} else {
 		return nil, false
+	}
+	if o.method == decoyHex {
+		raw, err := hex.DecodeString(rest)
+		o.raw = raw
+		return o, err == nil && len(raw) > tlsRecordHeader
 	}
 	// lower case: a filter may compare the name byte by byte
 	if o.decoy = strings.ToLower(rest); !ValidName(rest) {
@@ -470,6 +479,13 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 			return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "hellostart (fullhello: no one record decoy)"}, true, nil
 		}
 		return decoyPlan{real: data[:end], decoy: decoy, tail: data[end:], how: "hellostart"}, true, nil
+	case decoyHex:
+		framed := tlsRecordSplit(data, len(o.raw))
+		if framed == nil {
+			return decoyPlan{how: "the hex decoy is not shorter than the ClientHello"}, false, nil
+		}
+		n := len(o.raw)
+		return decoyPlan{real: framed[:n], decoy: o.raw, tail: framed[n:], how: "hex"}, true, nil
 	case decoyHello:
 		decoy, herr := freshHello(o.decoy)
 		if herr != nil {

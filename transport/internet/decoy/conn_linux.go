@@ -175,6 +175,9 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if !ok && plan.how != "" {
+		return c.unchanged(p, plan.how)
+	}
 	if !ok {
 		return c.unchanged(p, "the write is no whole TLS ClientHello with a server name (a mask above split or prefixed it?)")
 	}

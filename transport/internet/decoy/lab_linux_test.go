@@ -231,6 +231,7 @@ func TestDecoyLab(t *testing.T) {
 	scenarios = append(scenarios,
 		scenario{mode: `{` + sni + `}`, addr: labServer, conns: 6},
 		scenario{mode: `{"method":3,` + sni + `,"noop_fallback":true}`, addr: labServer, conns: 3},
+		scenario{mode: `{"method":4,` + sni + `,"drop":1,"ttl":2}`, addr: labServer, conns: 2},
 		scenario{mode: `{"method":0,` + sni + `,"drop":1,"ttl":2}`, addr: labServer6, conns: 1},
 		scenario{mode: `{"method":1,` + sni + `,"drop":3}`, addr: labServer6, conns: 1},
 		scenario{mode: `{` + sni + `}`, addr: labServer6, conns: 6},
@@ -353,6 +354,9 @@ func labClient(t *testing.T, dialMode string) {
 		}
 	}
 	opt := &decoyOption{method: decoyMethod(mode.Method), decoy: mode.SNI, mode: dropMode(mode.Drop), ttl: mode.TTL, noopFallback: mode.NoopFallback}
+	if opt.method == decoyHex {
+		opt.raw, _ = freshHello(mode.SNI)
+	}
 	conns, _ := strconv.Atoi(os.Getenv("XRAY_DECOY_LAB_CONNS"))
 	for i := 0; i < max(conns, 1); i++ {
 		conn, err := gonet.Dial("tcp", gonet.JoinHostPort(os.Getenv("XRAY_DECOY_LAB_ADDR"), "443"))
