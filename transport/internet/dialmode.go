@@ -91,7 +91,8 @@ type dialModeOptions struct {
 // typo fails the load and not every dial; any other value is passed through as before.
 // spoof reports a "Decoy222" option, which has needs of its own.
 func CheckDialMode(dialMode string) (spoof bool, err error) {
-	if !strings.Contains(strings.ToLower(dialMode), strings.ToLower(decoy222DialModeName)) {
+	// "spoof222": the option's name before Decoy222, refused here rather than at every dial
+	if lower := strings.ToLower(dialMode); !strings.Contains(lower, strings.ToLower(decoy222DialModeName)) && !strings.Contains(lower, "spoof222") {
 		return false, nil
 	}
 	opts, err := parseDialMode(dialMode)

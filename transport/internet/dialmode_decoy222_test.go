@@ -23,3 +23,16 @@ func TestParseDialModeFakeSni(t *testing.T) {
 		t.Errorf("oob and ttl alone: %+v, %v", opts, err)
 	}
 }
+
+// A dialMode with the option's old name must fail the config load, not every dial.
+func TestCheckDialModeRefusesTheOldName(t *testing.T) {
+	if _, err := CheckDialMode("Spoof222.auto.chatgpt.com"); err == nil {
+		t.Error("the old name must be refused when the config is built")
+	}
+	if ok, err := CheckDialMode("Decoy222.auto.chatgpt.com"); !ok || err != nil {
+		t.Errorf("Decoy222: %v, %v", ok, err)
+	}
+	if ok, err := CheckDialMode("oob.0"); ok || err != nil {
+		t.Errorf("oob alone: %v, %v", ok, err)
+	}
+}
