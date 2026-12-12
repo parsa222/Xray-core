@@ -204,7 +204,18 @@ func TestHexPlan(t *testing.T) {
 	if len(plan.real)+len(plan.tail) != len(hello)+tlsRecordHeader {
 		t.Fatal("the real bytes are not the hello in two records")
 	}
-	o.raw = make([]byte, len(hello))
+	small, _ := freshHello("a.com")
+	o, _ = Parse("hex.auto." + hex.EncodeToString(small))
+	a, _, _ := buildDecoyPlan(hello, o)
+	b, _, _ := buildDecoyPlan(hello, o)
+	as, ae, _ := sniSpan(a.decoy)
+	if len(o.fresh) != 3 || bytes.Equal(a.decoy, b.decoy) || bytes.Equal(helloSessionID(a.decoy), helloSessionID(b.decoy)) || string(a.decoy[as:ae]) != "a.com" || len(a.decoy) != len(small) {
+		t.Fatalf("a ClientHello decoy must change per connection and keep its name: %d spans", len(o.fresh))
+	}
+	for cut := range small {
+		freshSpans(small[:cut])
+	}
+	o.raw, o.fresh = make([]byte, len(hello)), nil
 	if _, ok, _ := buildDecoyPlan(hello, o); ok {
 		t.Fatal("a decoy as long as the hello must not be planned")
 	}

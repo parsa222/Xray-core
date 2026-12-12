@@ -40,6 +40,7 @@ type decoyOption struct {
 	method       decoyMethod
 	decoy        string
 	raw          []byte
+	fresh        [][2]int
 	mode         dropMode
 	ttl          int
 	noopFallback bool
@@ -68,7 +69,8 @@ var (
 //   - drop, how the decoy dies before the server: auto (a TTL measured per server),
 //     auto-ipopt (auto, or IPv4 options when no TTL can work), 1..255 (that TTL), ipopt
 //     (IPv4 options, no IPv6), md5 (a TCP MD5 signature)
-//   - name: the decoy SNI; with the method hex, the decoy's own bytes in hex (6 or more)
+//   - name: the decoy SNI; with the method hex, the decoy's own bytes in hex (6 or more); when they
+//     are a ClientHello, its random, session ID and key shares are new on each connection
 func Parse(spec string) (*Option, bool) {
 	o := &Option{method: decoyHello}
 	word, rest, _ := strings.Cut(spec, ".")
@@ -89,7 +91,7 @@ func Parse(spec string) (*Option, bool) {
 	}
 	if o.method == decoyHex {
 		raw, err := hex.DecodeString(rest)
-		o.raw = raw
+		o.raw, o.fresh = raw, freshSpans(raw)
 		return o, err == nil && len(raw) > tlsRecordHeader
 	}
 	// lower case: a filter may compare the name byte by byte
@@ -398,25 +400,49 @@ func freshHello(name string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		t := &helloTemplate{hello: h, fresh: [][2]int{
-			{tlsRecordHeader + tlsHandshakeHeader + 2, tlsSessionIDAt},
-			{tlsSessionIDAt + 1, tlsSessionIDAt + 1 + int(h[tlsSessionIDAt])},
-		}}
-		p, end := helloExtensions(h)
-		for q := p + 2; q+tlsExtensionHeader <= min(end, len(h)); q += tlsExtensionHeader + u16(h, q+2) {
-			// key_share with one X25519 entry: list length, group, key length, 32 key bytes
-			if key := q + tlsExtensionHeader + 6; key+32 <= len(h) && u16(h, q) == 51 && u16(h, q+6) == 0x1d && u16(h, q+8) == 32 {
-				t.fresh = append(t.fresh, [2]int{key, key + 32})
-			}
-		}
-		v, _ = helloTemplates.LoadOrStore(name, t)
+		v, _ = helloTemplates.LoadOrStore(name, &helloTemplate{hello: h, fresh: freshSpans(h)})
 	}
 	t := v.(*helloTemplate)
-	h := append([]byte{}, t.hello...)
-	for _, span := range t.fresh {
+	return refreshed(t.hello, t.fresh), nil
+}
+
+// freshSpans returns the random, session ID and key share keys of a ClientHello record,
+// nil when h is not one.
+func freshSpans(h []byte) (spans [][2]int) {
+	defer func() {
+		if recover() != nil {
+			spans = nil
+		}
+	}()
+	if len(h) <= tlsSessionIDAt || h[0] != tlsHandshakeRecord || h[tlsRecordHeader] != tlsClientHello {
+		return nil
+	}
+	add := func(from, to int) {
+		_ = h[from:to]
+		spans = append(spans, [2]int{from, to})
+	}
+	add(tlsRecordHeader+tlsHandshakeHeader+2, tlsSessionIDAt)
+	add(tlsSessionIDAt+1, tlsSessionIDAt+1+int(h[tlsSessionIDAt]))
+	p, end := helloExtensions(h)
+	for q := p + 2; q+tlsExtensionHeader <= end; q += tlsExtensionHeader + u16(h, q+2) {
+		if u16(h, q) != 51 {
+			continue
+		}
+		// key_share: list length, then group, key length, key
+		list := q + tlsExtensionHeader + 2
+		for k := list; k+4 <= list+u16(h, list-2); k += 4 + u16(h, k+2) {
+			add(k+4, k+4+u16(h, k+2))
+		}
+	}
+	return spans
+}
+
+func refreshed(hello []byte, spans [][2]int) []byte {
+	h := append([]byte{}, hello...)
+	for _, span := range spans {
 		_, _ = rand.Read(h[span[0]:span[1]])
 	}
-	return h, nil
+	return h
 }
 
 func isChangeCipherSpec(p []byte) bool {
@@ -485,7 +511,7 @@ func buildDecoyPlan(data []byte, o *decoyOption) (plan decoyPlan, ok bool, err e
 			return decoyPlan{how: "the hex decoy is not shorter than the ClientHello"}, false, nil
 		}
 		n := len(o.raw)
-		return decoyPlan{real: framed[:n], decoy: o.raw, tail: framed[n:], how: "hex"}, true, nil
+		return decoyPlan{real: framed[:n], decoy: refreshed(o.raw, o.fresh), tail: framed[n:], how: "hex"}, true, nil
 	case decoyHello:
 		decoy, herr := freshHello(o.decoy)
 		if herr != nil {
