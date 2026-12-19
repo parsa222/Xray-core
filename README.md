@@ -14,9 +14,15 @@ strict = close connection if sth goes wrong
 
 windows
 
-    normal way (no admin) : needs windows 10 1703 or newer . windows only lets two new connections do this at the same time , the rest wait their turn . so use sth that keeps few connections open (xhttp , mux)
+    normal way (no admin) : 
+    needs windows 10 1703 or newer . 
+    windows only lets two new connections do this at the same time , 
+    the rest wait their turn . 
+    so use sth that keeps few connections open (xhttp , mux)
 
-    admin way : put WinDivert.dll and WinDivert64.sys (official windivert 2.2.2 , x64 folder) next to xray.exe and run xray as administrator 
+    admin way : 
+    put WinDivert.dll and WinDivert64.sys (official windivert 2.2.2 , x64 folder) 
+    next to xray.exe and run xray as administrator 
 
 
 method = what it sees (default hello)
