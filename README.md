@@ -4,14 +4,19 @@ https://github.com/patterniha/Xray-core/pull/7
     "sockopt": { "dialMode": "Decoy222.domain.com" }
 
 
-    Decoy222.[strict.][dns.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>
+    Decoy222.[strict.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>
 
 name = domain
 
 strict = close connection if sth goes wrong
 
-dns = resolves the address and connects to that ip (in case its (ip , sni ) pair )
 
+
+windows
+
+    normal way (no admin) : needs windows 10 1703 or newer . windows only lets two new connections do this at the same time , the rest wait their turn . so use sth that keeps few connections open (xhttp , mux)
+
+    admin way : put WinDivert.dll and WinDivert64.sys (official windivert 2.2.2 , x64 folder) next to xray.exe and run xray as administrator 
 
 
 method = what it sees (default hello)
@@ -60,7 +65,6 @@ to check a dialMode from the terminal:
     $ xray tls decoy222 -addr 1.1.1.1:443 post.chess.com
     dialMode: valid
     strict: false
-    dns: false
     method: post
     drop: auto
     decoy name: chess.com
