@@ -95,7 +95,6 @@ type decoyOption struct {
 	raw    []byte
 	fresh  [][2]int
 	hello  func(name string, below int) []byte
-	dns    bool
 }
 
 type Option = decoyOption
@@ -111,10 +110,6 @@ func Parse(spec string) (*Option, bool) {
 	word, rest, _ := strings.Cut(spec, ".")
 	if word == "strict" {
 		o.strict = true
-		word, rest, _ = strings.Cut(rest, ".")
-	}
-	if word == "dns" && strings.Contains(rest, ".") {
-		o.dns = true
 		word, rest, _ = strings.Cut(rest, ".")
 	}
 	if (word == "hellostart" || word == "hostname") && strings.Contains(rest, ".") {
@@ -141,9 +136,6 @@ func Parse(spec string) (*Option, bool) {
 		return nil, false
 	}
 	if o.method == decoyHex {
-		if o.dns {
-			return nil, false
-		}
 		raw, err := hex.DecodeString(strings.TrimPrefix(name, "0x"))
 		o.raw, o.fresh = raw, freshSpans(raw)
 		return o, err == nil && len(raw) > tlsRecordHeader
@@ -166,8 +158,6 @@ func NewConn(ctx context.Context, conn gonet.Conn, opt *Option, controllers []Co
 func (o *Option) Embedded() bool { return o.method == decoyEmbed }
 
 func (o *Option) Strict() bool { return o.strict }
-
-func (o *Option) DNS() bool { return o.dns }
 
 func (o *Option) Method() string { return methods[o.method].word }
 

@@ -75,9 +75,6 @@ func TestParse(t *testing.T) {
 		{"strict.embed.3.chatgpt.com", decoyOption{method: decoyEmbed, drop: ttl(3), strict: true, decoy: "chatgpt.com"}},
 		{"embed.17.com", decoyOption{method: decoyEmbed, drop: ttl(17), decoy: "com"}},
 		{"auto.get.example.com", decoyOption{decoy: "get.example.com"}},
-		{"dns.chess.com", decoyOption{dns: true, decoy: "chess.com"}},
-		{"strict.dns.get.17.chess.com", decoyOption{strict: true, dns: true, method: decoyGet, drop: ttl(17), decoy: "chess.com"}},
-		{"dns.google", decoyOption{decoy: "dns.google"}},
 		{"auto.hostname.md5.example.com", decoyOption{decoy: "hostname.md5.example.com"}},
 		{"clienthello.auto.hello.com", decoyOption{decoy: "hello.com"}},
 		{"strict.fullhello.17.chatgpt.com", decoyOption{method: decoySwap, drop: ttl(17), strict: true, decoy: "chatgpt.com"}},
@@ -87,7 +84,7 @@ func TestParse(t *testing.T) {
 		{"strict.hex.md5.0x474554202F20", decoyOption{method: decoyHex, drop: decoyDrop{kind: dropMD5}, strict: true}},
 	} {
 		got, ok := Parse(c.spec)
-		if !ok || got.method != c.want.method || got.drop != c.want.drop || got.strict != c.want.strict || got.dns != c.want.dns || got.decoy != c.want.decoy {
+		if !ok || got.method != c.want.method || got.drop != c.want.drop || got.strict != c.want.strict || got.decoy != c.want.decoy {
 			t.Errorf("%s: got %+v, %v", c.spec, got, ok)
 		}
 		if ok && got.method == decoyHex && string(got.raw) != "GET / " {
@@ -97,7 +94,7 @@ func TestParse(t *testing.T) {
 	for _, bad := range []string{
 		"", "auto", "auto.", "embed", "md5", "strict", "strict.auto", "hellostart",
 		"0.a.com", "256.a.com", "+5.a.com", "017.a.com",
-		"dns.hex.474554202f20", "auto-ipopt.chatgpt.com", "hellostart.auto.chatgpt.com", "hostname.17.chatgpt.com", "embed.auto-ipopt.a.com", "get.auto-ipopt.a.com",
+		"auto-ipopt.chatgpt.com", "hellostart.auto.chatgpt.com", "hostname.17.chatgpt.com", "embed.auto-ipopt.a.com", "get.auto-ipopt.a.com",
 		"embed.md5.a.com", "embed.ipopt.a.com",
 		"hex.0x47455", "hex.0xzz", "hex.0x", "hex.SSH-2.0-OpenSSH", "hex.auto.4745542", "hex.auto.4745542F20", "hex.auto.chatgpt.com", "hex.auto.",
 		"auto.1.2.3.4", "auto.a.com.", "auto.a b.com", "auto.a..com", "auto.a_b.com",

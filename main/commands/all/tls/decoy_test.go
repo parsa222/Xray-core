@@ -7,13 +7,12 @@ import (
 
 func TestDescribeDecoy(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"Decoy222.strict.swap.17.chess.com", "dialMode: valid\nstrict: true\ndns: false\nmethod: swap\ndrop: ttl 17\ndecoy name: chess.com\n"},
-		{"Decoy222.embed.Chess.com", "dialMode: valid\nstrict: false\ndns: false\nmethod: embed\ndrop: auto\ndecoy name: chess.com\n"},
-		{"Decoy222.hex.md5.160301000401020304", "dialMode: valid\nstrict: false\ndns: false\nmethod: hex\ndrop: md5\n"},
-		{"dns.get.chess.com", "dialMode: valid\nstrict: false\ndns: true\nmethod: get\ndrop: auto\ndecoy name: chess.com\n"},
+		{"Decoy222.strict.swap.17.chess.com", "dialMode: valid\nstrict: true\nmethod: swap\ndrop: ttl 17\ndecoy name: chess.com\n"},
+		{"Decoy222.embed.Chess.com", "dialMode: valid\nstrict: false\nmethod: embed\ndrop: auto\ndecoy name: chess.com\n"},
+		{"Decoy222.hex.md5.160301000401020304", "dialMode: valid\nstrict: false\nmethod: hex\ndrop: md5\n"},
 		{"Decoy222.256.a.com", ""},
 		{"256.a.com", ""},
-		{"ttl.example.com", "dialMode: valid\nstrict: false\ndns: false\nmethod: hello\ndrop: auto\ndecoy name: ttl.example.com\n"},
+		{"ttl.example.com", "dialMode: valid\nstrict: false\nmethod: hello\ndrop: auto\ndecoy name: ttl.example.com\n"},
 		{"ttl.10", ""},
 		{"oob.0", ""},
 	} {

@@ -50,6 +50,6 @@ func warnForeignAddress(ctx context.Context, name string, ip gonet.IP) {
 		return
 	}
 	if foreignAddress(context.WithoutCancel(ctx), name, ip) {
-		errors.LogWarning(ctx, "Decoy222: ", ip, " is not an address of ", name, ". some filters count the decoy only on the name's own addresses: write Decoy222.dns.", name, " or use ", name, " as the outbound address")
+		errors.LogWarning(ctx, "Decoy222: ", ip, " is not an address of ", name, ". some filters count the decoy only on the name's own addresses: use ", name, " as the outbound address")
 	}
 }

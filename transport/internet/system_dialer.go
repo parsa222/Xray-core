@@ -65,18 +65,6 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
 		dialOpts = opts
 	}
 
-	if dialOpts != nil && dialOpts.fakeSni != nil && dialOpts.fakeSni.DNS() && dest.Network == net.Network_TCP {
-		name := dialOpts.fakeSni.EmbedName()
-		if ip, err := decoyAddress(ctx, name, dest.Address); err == nil {
-			errors.LogInfo(ctx, "Decoy222 dns: dialing ", ip, ", an address of ", name, ", in place of ", dest.Address)
-			dest.Address = net.IPAddress(ip)
-		} else if dialOpts.fakeSni.Strict() {
-			return nil, errors.New("Decoy222 dns: no address for ", name).Base(err)
-		} else {
-			errors.LogWarning(ctx, "Decoy222 dns: no address for ", name, ", dialing ", dest.Address, ": ", err)
-		}
-	}
-
 	conn, err := d.DialInitial(ctx, src, dest, sockopt)
 	if err != nil {
 		return conn, err

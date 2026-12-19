@@ -11,21 +11,23 @@ import (
 )
 
 const (
-	ttlLifetime  = 6 * time.Hour
-	ttlRetry     = 30 * time.Second
-	ttlNearest   = 4
-	ttlMargin    = 2
-	ttlMaxMargin = 8
-	ttlFailLimit = 2
-	ttlWait      = 4 * time.Second
+	ttlLifetime    = 6 * time.Hour
+	ttlRetry       = 30 * time.Second
+	ttlNearest     = 4
+	ttlMargin      = 2
+	ttlMaxMargin   = 8
+	ttlFailLimit   = 2
+	ttlStrikeLimit = 2
+	ttlWait        = 4 * time.Second
 )
 
 type ttlEntry struct {
-	hop, margin, fails int
-	guessed            bool
-	bad                [dropKinds]bool
-	at, until          time.Time
-	busy               chan struct{}
+	hop, margin, fails, strikes int
+	struck, guessed             bool
+	// bad: the decoy reached the server. gone: given up after decoys that got no answer
+	bad, gone [dropKinds]bool
+	at, until time.Time
+	busy      chan struct{}
 }
 
 func (e *ttlEntry) ttl() int {
@@ -94,9 +96,14 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 		defer c.mu.Unlock()
 		return e.ttl()
 	}
-	margin, bad := ttlMargin, [dropKinds]bool{}
+	margin, strikes := ttlMargin, 0
+	var bad, gone [dropKinds]bool
 	if e != nil {
 		margin, bad = e.margin, e.bad
+		// past ttlLifetime a drop given up gets another try
+		if now.Sub(e.at) < ttlLifetime {
+			gone, strikes = e.gone, e.strikes
+		}
 	}
 	c.prune(now)
 	network := netOf(key)
@@ -104,10 +111,11 @@ func (c *ttlCache) decoyTTL(key string, measure func() int) int {
 		e = &ttlEntry{hop: h.hop, margin: ttlMargin, guessed: true, at: now, until: now.Add(ttlLifetime)}
 		c.m[key] = e
 		c.mu.Unlock()
-		errors.LogDebug(context.Background(), "Decoy222: hop ", h.hop, " for ", key[strings.Index(key, ">")+1:], " taken from a neighbour")
+		server := key[strings.Index(key, ">")+1:]
+		errors.LogDebug(context.Background(), "Decoy222: hop ", h.hop, " for ", server, " taken from a neighbour")
 		return e.ttl()
 	}
-	e = &ttlEntry{margin: margin, bad: bad, busy: make(chan struct{})}
+	e = &ttlEntry{margin: margin, bad: bad, gone: gone, strikes: strikes, busy: make(chan struct{})}
 	c.m[key] = e
 	c.mu.Unlock()
 	hop := measure()
@@ -166,29 +174,58 @@ func (c *ttlCache) works(key string, kind dropMode) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.m[key]
-	return e == nil || !e.bad[kind]
+	return e == nil || !e.bad[kind] && !e.gone[kind]
 }
 
-func (c *ttlCache) failed(key string, used int) {
+// failed counts a decoy that got no answer. ttlFailLimit in a row re-measure the hop, or
+// give a drop without a TTL up; the TTL drop is given up once ttlStrikeLimit measurements
+// ended that way (a box that kills flows over a low TTL).
+func (c *ttlCache) failed(key string, d decoyDrop) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if e := c.settled(key); e != nil && used == e.ttl() {
-		e.fails++
-		if e.fails >= ttlFailLimit {
-			e.fails, e.margin = 0, max(e.margin-1, ttlMargin)
-			if retry := e.at.Add(ttlRetry); e.guessed {
-				e.until = time.Time{}
-			} else if retry.Before(e.until) {
-				e.until = retry
-			}
-		}
+	e := c.settled(key)
+	if e == nil || d.kind == dropTTL && d.ttl != e.ttl() {
+		return
 	}
+	if e.fails++; e.fails < ttlFailLimit {
+		return
+	}
+	e.fails = 0
+	if d.kind == dropTTL {
+		// one strike per measurement: the connections of one burst fail together
+		if e.struck {
+			return
+		}
+		e.struck = true
+		e.margin = max(e.margin-1, ttlMargin)
+		if retry := e.at.Add(ttlRetry); e.guessed {
+			e.until = time.Time{}
+		} else if retry.Before(e.until) {
+			e.until = retry
+		}
+		if e.strikes++; e.strikes < ttlStrikeLimit {
+			return
+		}
+		e.strikes = 0
+	}
+	e.gone[d.kind] = true
+	server := key[strings.Index(key, ">")+1:]
+	errors.LogWarning(context.Background(), "Decoy222: no answer from ", server, " after several decoys sent with ", d, ", auto tries another drop")
 }
 
 func (c *ttlCache) worked(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e := c.settled(key); e != nil {
-		e.fails = 0
+		e.fails, e.strikes = 0, 0
+	}
+}
+
+// forgive: every drop was given up here, so the cause was likely not the drop.
+func (c *ttlCache) forgive(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e := c.m[key]; e != nil {
+		e.gone, e.strikes = [dropKinds]bool{}, 0
 	}
 }

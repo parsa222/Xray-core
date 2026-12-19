@@ -82,7 +82,7 @@ func executeDecoy(cmd *base.Command, args []string) {
 	defer conn.Close()
 	hop := decoy.MeasureHop(context.Background(), conn)
 	if hop < 1 {
-		fmt.Println("hop: not measured (Linux and Android only, and the server must answer)")
+		fmt.Println("hop: not measured (Linux, Android and Windows only, and the server must answer)")
 		return
 	}
 	fmt.Println("hop:", hop)
@@ -106,7 +106,6 @@ func describeDecoy(w io.Writer, dialMode string) error {
 	}
 	fmt.Fprintln(w, "dialMode: valid")
 	fmt.Fprintln(w, "strict:", o.Strict())
-	fmt.Fprintln(w, "dns:", o.DNS())
 	fmt.Fprintln(w, "method:", o.Method())
 	fmt.Fprintln(w, "drop:", o.Drop())
 	if name := o.EmbedName(); name != "" {

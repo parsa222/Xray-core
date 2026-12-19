@@ -44,10 +44,11 @@ const dialModeSeparator = ";"
 // combined with "oob4"/"oob6", nor "ttl" with "ttl4"/"ttl6", e.g. "oob4.0,0;oob6.5,_,8"
 // sends oob.0,0 on IPv4 and oob.5,_,8 on IPv6.
 //
-// "Decoy222.[strict.][dns.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>"
+// "Decoy222.[strict.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>"
 // sends, before a TLS ClientHello, a decoy that reaches the middlebox but dies before the
-// server; the kernel's retransmission then carries the real bytes. Linux and Android (embed:
-// any OS), no root: "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com".
+// server, and the real bytes follow. Linux, Android and Windows, no root (embed: any OS):
+// "Decoy222.chatgpt.com", "Decoy222.swap.17.chatgpt.com". md5 on Windows needs
+// WinDivert.dll next to xray and administrator rights.
 // Not with "oob" or "ttl", and not under a finalmask that splits the ClientHello (fragment).
 const (
 	oobDialModeName      = "oob"
@@ -115,7 +116,7 @@ func parseDialMode(dialMode string) (*dialModeOptions, error) {
 	for _, entry := range strings.Split(dialMode, dialModeSeparator) {
 		if value, ok := strings.CutPrefix(entry, decoy222DialModeName+"."); ok {
 			if opts.fakeSni, ok = decoy.Parse(value); !ok || seen[decoy222DialModeName] {
-				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][dns.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>" once: `, dialMode)
+				return nil, errors.New(`invalid dialMode, want "Decoy222.[strict.][hello|swap|hex|get|post|embed.][1..255|ipopt|md5.]<name or hex>" once: `, dialMode)
 			}
 			seen[decoy222DialModeName] = true
 			continue

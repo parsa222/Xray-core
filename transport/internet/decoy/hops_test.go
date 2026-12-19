@@ -96,13 +96,13 @@ func TestDecoyTTLFailsInvalidate(t *testing.T) {
 	var calls atomic.Int32
 	measure := fakeHop(19, &calls)
 	c.decoyTTL("k", measure)
-	c.failed("k", c.m["k"].ttl())
+	c.failed("k", ttlDrop(c.m["k"].ttl()))
 	c.worked("k")
-	c.failed("k", c.m["k"].ttl())
+	c.failed("k", ttlDrop(c.m["k"].ttl()))
 	if c.decoyTTL("k", measure); calls.Load() != 1 {
 		t.Fatalf("a success between two fails must keep the entry, measured %d times", calls.Load())
 	}
-	c.failed("k", c.m["k"].ttl())
+	c.failed("k", ttlDrop(c.m["k"].ttl()))
 	if c.decoyTTL("k", measure); calls.Load() != 1 {
 		t.Fatalf("no re-measure within %v of the last one, measured %d times", ttlRetry, calls.Load())
 	}
@@ -168,8 +168,8 @@ func TestNeighbourGuess(t *testing.T) {
 		t.Fatalf("after a reach on the guessed server: first %d, second %d", a, b)
 	}
 	n := calls.Load()
-	c.failed(second, 16)
-	c.failed(second, 16)
+	c.failed(second, ttlDrop(16))
+	c.failed(second, ttlDrop(16))
 	if got := c.decoyTTL(second, fakeHop(12, &calls)); calls.Load() != n+1 || c.m[second].guessed {
 		t.Fatalf("a failed guess must be measured on the next dial: TTL %d, measured %d more times", got, calls.Load()-n)
 	}
@@ -178,5 +178,43 @@ func TestNeighbourGuess(t *testing.T) {
 	}
 	if netOf("k") != "" || netOf("a>[2001:db8:1:2::3]:443") != "a>2001:db8:1::" {
 		t.Fatalf("netOf: %q %q", netOf("k"), netOf("a>[2001:db8:1:2::3]:443"))
+	}
+}
+
+func TestAutoGivesUpAFailingDrop(t *testing.T) {
+	c := newTTLCache()
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	var calls atomic.Int32
+	measure := fakeHop(19, &calls)
+	for round := 0; round < ttlStrikeLimit; round++ {
+		if !c.works("k", dropTTL) {
+			t.Fatalf("the ttl drop was given up after %d rounds", round)
+		}
+		// a burst on one measurement counts as one round
+		ttl := c.decoyTTL("k", measure)
+		for range 2 * ttlFailLimit {
+			c.failed("k", ttlDrop(ttl))
+		}
+		now = now.Add(ttlRetry + time.Second)
+	}
+	if c.works("k", dropTTL) || !c.works("k", dropMD5) {
+		t.Fatal("two failed rounds must give the ttl drop up, and only that one")
+	}
+	for range ttlFailLimit {
+		c.failed("k", decoyDrop{kind: dropMD5})
+	}
+	if c.works("k", dropMD5) || !c.works("k", dropOptions) {
+		t.Fatal("a drop without a ttl is given up after one round")
+	}
+	if c.forgive("k"); !c.works("k", dropTTL) || !c.works("k", dropMD5) {
+		t.Fatal("forgive must bring every drop back")
+	}
+	for range ttlFailLimit {
+		c.failed("k", decoyDrop{kind: dropMD5})
+	}
+	now = now.Add(ttlLifetime)
+	if c.decoyTTL("k", measure); !c.works("k", dropMD5) {
+		t.Fatal("a drop given up gets another try after ttlLifetime")
 	}
 }

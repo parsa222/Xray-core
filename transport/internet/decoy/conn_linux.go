@@ -17,26 +17,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var decoyVerdictWait = 3 * time.Second
-
-var ttls = newTTLCache()
-
-const (
-	decoyQueueWait  = time.Second
-	decoyPoll       = time.Millisecond
-	decoyAckWait    = 5 * time.Second
-	decoySettle     = 5 * time.Millisecond
-	decoySettleMost = 500 * time.Millisecond
-	hopLast         = 30
-	hopFineTries    = 2
-	hopWait         = 2500 * time.Millisecond
-	hopGrace        = 20 * time.Millisecond
-)
-
-var hopCoarse = []int{4, 6, 12, 20, 24}
-
-var ipOptionNops = []byte{1, 1, 1, 1}
-
 var md5Key = []byte("xray")
 
 var drops = [dropKinds]struct {
@@ -121,15 +101,7 @@ func newDecoyConn(ctx context.Context, conn net.Conn, opt *decoyOption, controll
 	return c, nil
 }
 
-func (c *decoyConn) TcpMaskConn() {}
-
-func (c *decoyConn) SetDecoyHello(hello func(name string, below int) []byte) { c.opt.hello = hello }
-
-func (c *decoyConn) RawConn() net.Conn { return c.Conn }
-
 func (c *decoyConn) Splice() bool { return true }
-
-func (c *decoyConn) SyscallConn() (syscall.RawConn, error) { return c.raw, nil }
 
 func (c *decoyConn) Close() error {
 	// a closed fd tells nothing, and a second Close reads nil: keep what the first read
@@ -144,30 +116,6 @@ func (c *decoyConn) info() (info *unix.TCPInfo, gone bool) {
 		return info, false
 	}
 	return c.closing.Load(), true
-}
-
-func (c *decoyConn) Write(p []byte) (int, error) {
-	if c.phase.CompareAndSwap(0, 1) {
-		return c.spoof(p, 0, true)
-	}
-	// the second ClientHello, after a HelloRetryRequest
-	if c.phase.Load() == 1 && !isChangeCipherSpec(p) {
-		c.phase.Store(2)
-		if at := secondHelloAt(p); at >= 0 {
-			return c.spoof(p, at, false)
-		}
-	}
-	return c.Conn.Write(p)
-}
-
-func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
-	if c.opt.strict {
-		c.Conn.Close()
-		return 0, errors.New("Decoy222 strict: closed the connection to ", c.addr, ", ", why)
-	}
-	Count("unchanged")
-	errors.LogWarning(c.ctx, "Decoy222: sent unchanged to ", c.addr, ", ", why)
-	return c.Conn.Write(p)
 }
 
 func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
@@ -229,18 +177,6 @@ func (c *decoyConn) spoof(p []byte, skip int, first bool) (int, error) {
 	return len(p), nil
 }
 
-// A TLS 1.3 ServerHello echoes the session ID of the ClientHello it answers. A TLS 1.2
-// server picks its own, so only the decoy's ID proves anything.
-func (c *decoyConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		if sid := c.sid.Swap(nil); sid != nil && bytes.Equal(helloSessionID(p[:n]), *sid) {
-			c.reportReached()
-		}
-	}
-	return n, err
-}
-
 func (c *decoyConn) reportReached() {
 	if !c.reported.CompareAndSwap(false, true) {
 		return
@@ -250,21 +186,6 @@ func (c *decoyConn) reportReached() {
 		Count("reached")
 		ttls.reached(c.key, c.drop)
 	}
-}
-
-func (c *decoyConn) pickDrop() (decoyDrop, bool) {
-	if c.opt.drop.kind != dropAuto {
-		return c.opt.drop, c.opt.drop.usable(c.ipv6)
-	}
-	if ttl := c.autoTTL(); ttl > 0 {
-		return decoyDrop{kind: dropTTL, ttl: ttl}, true
-	}
-	for kind := dropTTL + 1; kind < dropKinds; kind++ {
-		if d := (decoyDrop{kind: kind}); d.usable(c.ipv6) && ttls.works(c.key, kind) {
-			return d, true
-		}
-	}
-	return decoyDrop{}, false
 }
 
 func (c *decoyConn) autoTTL() int {
@@ -317,7 +238,7 @@ func (c *decoyConn) watchDecoy(before *unix.TCPInfo) {
 	}
 }
 
-// verdict judges the TTL by TCP_INFO, not by Read: Freedom splices the raw fd past it. No
+// verdict judges the drop by TCP_INFO, not by Read: Freedom splices the raw fd past it. No
 // data within decoyVerdictWait is a failure too, a middlebox may drop and not reset.
 func (c *decoyConn) verdict(before, info *unix.TCPInfo) {
 	wait := decoyPoll
@@ -345,7 +266,7 @@ func (c *decoyConn) verdict(before, info *unix.TCPInfo) {
 			}
 			Count("noreply")
 			errors.LogWarning(c.ctx, "Decoy222: no answer from ", c.addr, " after the decoy sent with ", c.drop)
-			ttls.failed(c.key, c.drop.ttl)
+			ttls.failed(c.key, c.drop)
 			return
 		}
 		// short steps: an fd closed right after the server data reads as a failure
@@ -428,29 +349,7 @@ func measureHop(ctx context.Context, raw syscall.RawConn, remote *net.TCPAddr, i
 	if info != nil && info.Rtt > 0 {
 		h.wait = min(hopWait, 2*time.Duration(info.Rtt)*time.Microsecond+100*time.Millisecond)
 	}
-	hop, below := h.round(hopCoarse), 0
-	if hop == 0 {
-		hop, below = h.round([]int{hopLast}), hopCoarse[len(hopCoarse)-1]
-	}
-	if hop == 0 {
-		return 0
-	}
-	for _, ttl := range hopCoarse {
-		if ttl < hop {
-			below = ttl
-		}
-	}
-	// per-flow load balancing gives one server several path lengths: two flows per TTL
-	var fine []int
-	for ttl := max(below+1, ttlNearest-1); ttl < hop; ttl++ {
-		for range hopFineTries {
-			fine = append(fine, ttl)
-		}
-	}
-	if lower := h.round(fine); lower > 0 {
-		hop = lower
-	}
-	return hop
+	return searchHop(h.round)
 }
 
 func (h *hopProbe) round(ttls []int) int {
@@ -540,13 +439,6 @@ func pollHop(fds, ttls []int, wait time.Duration) int {
 			p.Fd = -1
 		}
 	}
-}
-
-func ttlSockopt(ipv6 bool) (level, opt int) {
-	if ipv6 {
-		return unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS
-	}
-	return unix.IPPROTO_IP, unix.IP_TTL
 }
 
 func setMD5(fd int, ip net.IP, key []byte) error {
